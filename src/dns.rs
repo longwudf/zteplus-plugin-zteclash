@@ -436,18 +436,21 @@ async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> 
     Ok(ans)
 }
 
-pub async fn run_dns_servers(listen_addr: SocketAddr, state: Arc<DnsServerState>) -> io::Result<()> {
-    let udp = Arc::new(UdpSocket::bind(listen_addr).await?);
-    let tcp = TcpListener::bind(listen_addr).await?;
+pub async fn run_dns_servers(udp: UdpSocket, tcp: TcpListener, state: Arc<DnsServerState>, mut udp_probe: crate::health::Inbox, tcp_probe: crate::health::Inbox) -> io::Result<()> {
+    let udp = Arc::new(udp);
     let sem = Arc::new(tokio::sync::Semaphore::new(64));
 
     let udp_state = state.clone();
     let udp_sem = sem.clone();
     let udp_sock = udp.clone();
-    tokio::spawn(async move {
+    let serve_udp = async move {
         let mut buf = [0u8; 4096];
         loop {
-            match udp_sock.recv_from(&mut buf).await {
+            let received = tokio::select! {
+                Some(ack) = udp_probe.recv() => { let _ = ack.send(()); continue; },
+                result = udp_sock.recv_from(&mut buf) => result,
+            };
+            match received {
                 Ok((n, peer)) => {
                     let pkt = buf[..n].to_vec();
                     let st = udp_state.clone();
@@ -462,13 +465,22 @@ pub async fn run_dns_servers(listen_addr: SocketAddr, state: Arc<DnsServerState>
                         }
                     });
                 }
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(e) => return Err(e),
             }
         }
-    });
+    };
+    tokio::select! {
+        result = serve_udp => result,
+        result = serve_tcp(tcp, state, sem, tcp_probe) => result,
+    }
+}
 
+async fn serve_tcp(tcp: TcpListener, state: Arc<DnsServerState>, sem: Arc<tokio::sync::Semaphore>, mut probe: crate::health::Inbox) -> io::Result<()> {
     loop {
-        let (mut stream, _) = tcp.accept().await?;
+        let (mut stream, _) = tokio::select! {
+            Some(ack) = probe.recv() => { let _ = ack.send(()); continue; },
+            result = tcp.accept() => result?,
+        };
         let st = state.clone();
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             continue;
@@ -559,4 +571,44 @@ fn build_aaaa_resp(req_q: &[u8], ip: Ipv6Addr, ttl: u32) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_be_bytes());
     out.extend_from_slice(&ip.octets());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, RunMode};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pause_uses_real_dns_and_preserves_previous_mappings() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.mode = RunMode::Global;
+        cfg.enabled = true;
+        let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
+        let dns = DnsServerState::new(upstream.local_addr().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+        let fake = dns.handle_query(q).await.unwrap();
+        let addr = Ipv4Addr::from(<[u8; 4]>::try_from(&fake[fake.len()-4..]).unwrap());
+        assert_eq!(&addr.octets()[..2], &[198, 18]);
+        cfg.enabled = false;
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        let real = build_a_resp(q, Ipv4Addr::new(192, 0, 2, 7), 30);
+        let answer = async {
+            let mut buf = [0; 512];
+            let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], q);
+            upstream.send_to(&real, peer).await.unwrap();
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dns.handle_query(q), answer)
+        }).await.unwrap();
+        assert_eq!(result.unwrap(), real);
+        assert_eq!(dns.fake_pool.lock().unwrap().lookup_and_pin(addr).as_deref(), Some("example.com"));
+        cfg.enabled = true;
+        cfg.mode = RunMode::Direct;
+        assert!(!compile(&cfg).should_fake_ip("example.com"));
+        cfg.mode = RunMode::Global;
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        assert_eq!(dns.handle_query(q).await.unwrap(), fake);
+    }
 }

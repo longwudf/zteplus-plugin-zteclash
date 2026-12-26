@@ -162,7 +162,7 @@
 
   function renderOverview() {
     if (!state) return;
-    $("coreVer").textContent = "v" + (state.version || "1.0.0");
+    $("coreVer").textContent = "v" + (state.version || "1.0.1");
     $("hdrMeta").textContent = `${state.profile}档 (${state.slot_capacity} 槽) · 上游 DNS ${state.upstream_dns} · CA ${state.roots_loaded ? "已加载" : "内置"}`;
     const modeZh = state.mode === "global" ? "全局模式" : state.mode === "direct" ? "直连模式" : "规则模式";
     $("annText").textContent = state.enabled

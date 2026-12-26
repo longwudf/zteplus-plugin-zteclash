@@ -2,6 +2,7 @@ mod config;
 mod dns;
 mod geosite;
 mod groups;
+mod health;
 mod inbound;
 mod netutil;
 mod outbound;
@@ -25,10 +26,13 @@ fn main() {
         .build()
         .expect("failed to create tokio runtime");
 
-    rt.block_on(async_main());
+    if let Err(e) = rt.block_on(async_main()) {
+        eprintln!("Core service failed: {e}");
+        std::process::exit(1);
+    }
 }
 
-async fn async_main() {
+async fn async_main() -> std::io::Result<()> {
     let data_dir = std::env::var("RPKG_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
@@ -40,7 +44,7 @@ async fn async_main() {
 
     let roots_ok = tls::init_roots(&data_dir.to_string_lossy());
     eprintln!(
-        "ZTEClash v1.0.0 starting (host CA roots loaded: {roots_ok})"
+        "ZTEClash v1.0.1 starting (host CA roots loaded: {roots_ok})"
     );
 
     let lan_ip: IpAddr = std::env::var("RPKG_LAN_IP")
@@ -77,38 +81,32 @@ async fn async_main() {
     let bridge = std::env::var("RPKG_LAN_BRIDGE").unwrap_or_default();
 
     let state = state::AppState::init(lan_ip, upstream_dns, data_dir, assets_dir, bridge);
-    state.start_background_tasks();
 
     let dns_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dns_port);
     let redir_addr = SocketAddr::new(lan_ip, redir_port);
     let web_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), admin_port);
 
-    eprintln!(
-        "ZTEClash listening: web={web_addr} dns={dns_addr} redir={redir_addr} upstream_dns={upstream_dns}"
-    );
+    // Bind every mandatory socket before serving health or handing DNS to the router.
+    let udp = tokio::net::UdpSocket::bind(dns_addr).await?;
+    let tcp = tokio::net::TcpListener::bind(dns_addr).await?;
+    let redir = tokio::net::TcpListener::bind(redir_addr).await?;
+    let web = tokio::net::TcpListener::bind(web_addr).await?;
+    let (health, udp_probe, tcp_probe, redir_probe) = health::Health::new();
+    state.start_background_tasks();
+    eprintln!("ZTEClash listening: web={web_addr} dns={dns_addr} redir={redir_addr}");
+    // No detached core tasks. If any listener fails, stop serving /health and let
+    // the host supervisor restore networking and restart this process.
+    let result = tokio::select! {
+        r = dns::run_dns_servers(udp, tcp, state.dns.clone(), udp_probe, tcp_probe) => r,
+        r = inbound::run_redirect_server(redir, state.clone(), redir_probe) => r,
+        r = web::run_web_server(web, state.clone(), std::sync::Arc::new(health)) => r,
+        _ = wait_for_shutdown(&state) => Ok(()),
+    };
+    state.telemetry.disconnect_all();
+    result
+}
 
-    let dns_state = state.dns.clone();
-    tokio::spawn(async move {
-        if let Err(e) = dns::run_dns_servers(dns_addr, dns_state).await {
-            eprintln!("DNS server error: {e}");
-        }
-    });
-
-    let redir_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = inbound::run_redirect_server(redir_addr, redir_state).await {
-            eprintln!("Redirect server error: {e}");
-        }
-    });
-
-    let web_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = web::run_web_server(web_addr, web_state).await {
-            eprintln!("Web server error: {e}");
-        }
-    });
-
-    // Signal handling: SIGTERM/SIGINT graceful exit, SIGHUP hot config reload (Unix)
+async fn wait_for_shutdown(_state: &std::sync::Arc<state::AppState>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -120,7 +118,7 @@ async fn async_main() {
                 _ = sigterm.recv() => break,
                 _ = sigint.recv() => break,
                 _ = sighup.recv() => {
-                    state.reload_from_disk();
+                    _state.reload_from_disk();
                 }
             }
         }
@@ -129,7 +127,4 @@ async fn async_main() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-
-    eprintln!("ZTEClash shutting down cleanly");
-    state.telemetry.disconnect_all();
 }

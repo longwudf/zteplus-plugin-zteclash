@@ -13,10 +13,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Transparent IPv4 TCP REDIRECT server (`$RPKG_LAN_IP:17943`).
-pub async fn run_redirect_server(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+pub async fn run_redirect_server(listener: TcpListener, state: Arc<AppState>, mut probe: crate::health::Inbox) -> io::Result<()> {
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = tokio::select! {
+            Some(ack) = probe.recv() => { let _ = ack.send(()); continue; },
+            result = listener.accept() => result?,
+        };
         let st = state.clone();
         let Ok(permit) = st.slots.clone().try_acquire_owned() else {
             st.telemetry.refused.fetch_add(1, Ordering::Relaxed);
@@ -80,6 +82,9 @@ async fn handle_redirect_conn(
         ip: fake_ip_pin,
     };
 
+    // Retain the original mapping for clients still holding a cached Fake-IP.
+    let mapped_domain = domain.clone();
+
     // Optional OpenClash Traffic Sniffing (TLS SNI / HTTP Host)
     let sniff_cfg = state.config.read().unwrap().sniff.clone();
     let (prefix, sniffed_domain) = if sniff_cfg.enabled && (domain.is_empty() || sniff_cfg.override_destination) {
@@ -105,13 +110,13 @@ async fn handle_redirect_conn(
     let proxies = state.proxies.read().unwrap().clone();
 
     let (outbound, rule_desc, display_host) = if !enabled {
-        // Paused: still allow direct forwarding for static Telegram REDIRECT hook
-        if is_telegram_ip(orig.ip()) {
-            let (ob, _) = proxies.resolve("DIRECT", "");
-            (ob, "已暂停直连".to_string(), orig.ip().to_string())
-        } else {
+        if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
             return Ok(());
         }
+        domain = mapped_domain;
+        let (ob, _) = proxies.resolve("DIRECT", "");
+        let host = if domain.is_empty() { orig.ip().to_string() } else { domain.clone() };
+        (ob, "已暂停直连".to_string(), host)
     } else {
         let decision = rules.evaluate(
             &domain,

@@ -13,20 +13,19 @@ use rand::RngCore;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-pub async fn run_web_server(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+pub async fn run_web_server(listener: TcpListener, state: Arc<AppState>, health: Arc<crate::health::Health>) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let st = state.clone();
+        let check = health.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, st).await;
+            let _ = handle_http_conn(stream, st, &check).await;
         });
     }
 }
@@ -39,7 +38,7 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<()> {
+async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>, health: &crate::health::Health) -> io::Result<()> {
     let req = match read_http_request(&mut stream).await {
         Ok(Some(r)) => r,
         _ => return Ok(()),
@@ -95,7 +94,8 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>) -> io::Re
                 return stream.flush().await;
             }
             "/health" => {
-                return write_json(&mut stream, 200, &serde_json::json!({"ok": true})).await;
+                let (status, body) = health.status().await;
+                return write_json(&mut stream, status, &body).await;
             }
             _ => {}
         }
@@ -228,6 +228,7 @@ async fn write_json(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let hdr = format!(
@@ -1337,7 +1338,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
 
         // ---- Clash / Mihomo External Controller Compatible API ----
         ("GET", "/version") => ok_resp(serde_json::json!({
-            "version": "ZTEClash 1.0.0",
+            "version": "ZTEClash 1.0.1",
             "meta": true,
             "premium": true,
         })),
@@ -1484,7 +1485,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .collect();
 
     ok_resp(serde_json::json!({
-        "version": "1.0.0",
+        "version": "1.0.1",
         "engine": "ZTEClash Pure Rust (Zero-GC)",
         "enabled": cfg.enabled,
         "mode": cfg.mode,
@@ -1577,7 +1578,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     }
     let events = state.telemetry.get_events(0);
     let md = format!(
-        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.0.0 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
+        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.0.1 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
         state.profile_name,
         state.slot_capacity,
         cfg.mode.as_str(),
@@ -1604,7 +1605,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     serde_json::json!({
         "markdown": md,
         "json": {
-            "version": "1.0.0",
+            "version": "1.0.1",
             "profile": state.profile_name,
             "mode": cfg.mode.as_str(),
             "enabled": cfg.enabled,

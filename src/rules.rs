@@ -213,6 +213,7 @@ pub struct RouteDecision {
 
 #[derive(Clone)]
 pub struct RuleEngine {
+    enabled: bool,
     pub mode: RunMode,
     pub default_group: String,
     pub preset: RulePreset,
@@ -323,6 +324,7 @@ impl RuleEngine {
             .filter_map(|s| IpNet::parse(s))
             .collect();
         Self {
+            enabled: cfg.enabled,
             mode: cfg.mode,
             default_group: cfg.default_group.clone(),
             preset: cfg.rules.preset,
@@ -533,7 +535,7 @@ impl RuleEngine {
 
     /// Quick DNS-time check: should this domain receive a Fake-IP?
     pub fn should_fake_ip(&self, domain: &str) -> bool {
-        if self.mode == RunMode::Direct {
+        if !self.enabled || self.mode == RunMode::Direct {
             return false;
         }
         let d = self.evaluate(domain, None, 443, None, None);
