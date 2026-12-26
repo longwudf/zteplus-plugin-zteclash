@@ -126,12 +126,12 @@
 
       <!-- Row 3: Official OpenClash Area Bypass + Sniffer + IPv6 + Games -->
       <div class="card-row dual-cards">
-        <div class="sub-card">
-          <div class="card-title">分流预设 <small>选择后进入规则模式</small></div>
-          <div class="oc-radio" id="areaBypassSeg">
-            <button data-area="bypass_cn" aria-pressed="false">大陆</button>
-            <button data-area="community" aria-pressed="true">海外</button>
-            <button data-area="global" aria-pressed="false">关闭</button>
+        <div class="sub-card preset-card">
+          <div class="card-title"><span id="presetLabel">分流预设</span><small>选择后进入规则模式</small></div>
+          <div class="oc-radio" id="areaBypassSeg" role="group" aria-labelledby="presetLabel" aria-describedby="areaHint">
+            <button data-area="bypass_cn" aria-pressed="false">绕过大陆</button>
+            <button data-area="community" aria-pressed="false">仅代理列表</button>
+            <button data-area="global" aria-pressed="false">关闭绕过</button>
             <button data-area="custom" aria-pressed="false">自定义</button>
           </div>
           <small id="areaHint" role="status"></small>
@@ -603,13 +603,13 @@
     <div id="sub-o-rules" class="stack" hidden>
       <div class="row between fwrap">
         <div class="row fwrap">
-          <select id="rulePreset" style="width:260px">
-            <option value="community">海外精简代理列表，其余直连</option>
-            <option value="bypass_cn">绕过中国大陆（CN 直连，境外代理）</option>
-            <option value="global">全域名代理（保留内网直连）</option>
-            <option value="custom">纯自定义 Clash 规则</option>
+          <select id="rulePreset" aria-label="分流预设" style="width:260px;max-width:100%">
+            <option value="bypass_cn">绕过大陆（大陆域名直连）</option>
+            <option value="community">仅代理列表（其余域名直连）</option>
+            <option value="global">关闭绕过（域名默认走代理）</option>
+            <option value="custom">自定义（未命中时直连）</option>
           </select>
-          <label class="check"><input id="ruleBuiltin" type="checkbox" />内置 MetaCubeX MRS</label>
+          <label class="check"><input id="ruleBuiltin" type="checkbox" />启用内置代理列表</label>
           <label class="check"><input id="ruleDirectGames" type="checkbox" />游戏平台直连</label>
         </div>
         <button class="oc-btn oc-btn-apply sm" id="btnSaveRules">保存配置</button>

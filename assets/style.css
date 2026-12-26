@@ -196,9 +196,14 @@ html, body {
 .quick-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .quick-grid .oc-btn { width: 100%; height: 29px; padding: 0 6px; font-size: 12px; }
 
-#areaHint { display: block; margin-top: 6px; line-height: 1.5; }
+.preset-card { container-type: inline-size; }
+#areaHint { line-height: 1.5; }
 #areaBypassSeg[aria-busy="true"] + #areaHint { color: var(--primary-color); }
-#areaBypassSeg button { padding-inline: 2px; }
+#areaBypassSeg { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#areaBypassSeg button { min-height: 34px; padding-inline: 3px; }
+@container (min-width: 360px) {
+  #areaBypassSeg { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 
 /* OpenClash Checkmark Radio Group */
 .oc-radio { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; width: 100%; }

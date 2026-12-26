@@ -166,10 +166,10 @@
   let overviewEpoch = 0;
   let statusRequest = 0;
   const presetHelp = {
-    bypass_cn: "大陆域名直连，其余域名代理",
-    community: "海外列表内域名代理，其余直连",
-    global: "关闭区域绕过，默认代理所有域名",
-    custom: "使用自定义规则，未命中时直连",
+    bypass_cn: "大陆域名直连，其余域名走代理",
+    community: "只代理内置列表中的域名，其余直连",
+    global: "域名默认走代理，仍遵循自定义规则",
+    custom: "按自定义规则分流，未命中时直连",
   };
 
   function paintControls() {
@@ -193,11 +193,12 @@
       }
     }
     const hasMatch = state.rules.custom_rules?.some((r) => r.kind?.toUpperCase() === "MATCH");
-    const note = v.mode !== "rule" ? "点击预设将切回规则模式"
+    const preset = Array.from($("areaBypassSeg").children).find((b) => b.dataset.area === v.preset);
+    const note = v.mode !== "rule" ? "切回规则模式将沿用「" + (preset?.textContent || "已保存的预设") + "」"
       : hasMatch ? "自定义 MATCH 优先，预设可能不会命中"
-      : v.preset === "community" && !state.rules.builtin_proxy_list ? "内置列表已停用，可在规则设置中开启"
+      : v.preset === "community" && !state.rules.builtin_proxy_list ? "内置代理列表已停用，可在「规则设置」中开启"
       : presetHelp[v.preset];
-    $("areaHint").textContent = (pending.length ? "保存中… " : !v.enabled ? "核心未运行，已保存的设置在启动后生效。 " : "") + note;
+    $("areaHint").textContent = (pending.length ? "保存中… " : !v.enabled ? "核心启动后生效。" : "") + note;
     $("areaBypassSeg").setAttribute("aria-busy", String(pending.length > 0));
   }
 
@@ -914,6 +915,9 @@
     });
 
     // Overview Controls
+    for (const button of $("areaBypassSeg").children) {
+      button.title = presetHelp[button.dataset.area];
+    }
     $("swCore").onchange = (ev) => changeOverview("toggle", { enabled: ev.target.checked }, ev.target.checked ? "核心已启动" : "核心已停止");
     const doReload = async () => {
       try {
