@@ -1,0 +1,40 @@
+# ZTEClash 安装与使用
+
+[返回项目首页](../README.md) · [下载发布包](https://github.com/longwudf/zteplus-plugin-zteclash/releases/latest)
+
+## 安装插件
+
+1. 确认路由器使用 ARM64 架构，已安装 ZTEPlus 2.2.0 或更高版本。安装前请备份原有配置。
+2. 下载同一版本的 `.rpkg`、`zteclash.pub` 和 `SHA256SUMS.txt`，核对安装包校验值。首次使用公钥时，请先确认来源。
+3. 登录 ZTEPlus，在 **插件中心** 上传 `.rpkg` 并启用。进入 **ZTEClash → 配置订阅**，导入自己的订阅或配置。
+4. 打开 **控制面板** 选择出口，再从 **运行状态** 启用分流。
+
+## 给电视设置直连
+
+在 **插件设置 → 黑白名单** 中选择黑名单模式。在在线设备列表找到电视，点击 **直连**，确认草稿后点击 **保存配置**。其他设备继续按原有规则分流。
+
+![示例中的两条设备直连规则](media/devices.png)
+
+## 协议与规则
+
+- **多协议出站**：`DIRECT`、`REJECT`、`REJECT-DROP`、`Shadowsocks` (AEAD & **SS-2022 BLAKE3** + `obfs`/`v2ray-plugin`)、`Trojan`、`VMess` (AEAD)、`VLESS`、`AnyTLS`（连接池 + 指纹绑定 + PEM 试连）、`Hysteria2`（QUIC + **端口跳跃**）、`TUIC v5`、`SOCKS5`、`HTTP`、`dialer-proxy` 链式代理。
+- **传输层**：TCP、TLS 1.3/1.2、WebSocket、HTTP/2、gRPC、XHTTP、QUIC。
+- **策略组与规则**：`select`、`url-test`、`fallback`、`load-balance`；常用 Clash 规则 + 内置 MetaCubeX `.mrs` 懒加载 + 远程 `Rule-Providers`（支持 GitHub CDN 加速）。
+- **DNS / 嗅探 / 流量控制**：Fake-IP（黑名单/白名单模式）、DoH、`nameserver-policy`、自定义 Hosts、TLS SNI / HTTP Host 嗅探、局域网黑白名单与单设备 MAC/IP 直连分流、仅代理常用端口与 WAN 目标绕过。
+- **诊断与导出**：IP 归属双路检测、网站连通性检测、流媒体解锁检测、DNS 诊断、规则模拟、PAC 配置生成（`/proxy.pac`）、Clash YAML 导出、Clash External Controller API。
+
+## 运行范围
+
+透明转发只覆盖 Fake-IP 和指定网段的 IPv4 TCP 流量。内置 GEOIP 使用精简网段表。暂停分流后，新的 DNS 查询不再分配 Fake-IP，仍有映射的旧地址可走直连。
+
+健康检查会分别探测 DNS 的 UDP、TCP 处理循环和透明转发循环。外网和节点是否可达，需要另外检查。
+
+## 从源码构建 `.rpkg`
+
+前置依赖：Rust (`aarch64-unknown-linux-musl` + `rust-lld`)、Node.js、`xz`、以及 ZTEPlus 官方 `rpkg` 工具（放到 `scripts/rpkg.exe`）。
+
+```powershell
+.\scripts\pack.ps1
+```
+
+产物位于 `dist/zteclash-1.0.1-arm64.rpkg`、`dist/zteclash.pub` 与 `dist/SHA256SUMS.txt`。

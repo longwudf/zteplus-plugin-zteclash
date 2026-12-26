@@ -1,60 +1,42 @@
 <p align="center">
-  <img src="assets/icon.svg" width="96" height="96" alt="ZTEClash Logo" />
+  <img src="assets/icon.svg" width="76" height="76" alt="ZTEClash" />
 </p>
 
 <h1 align="center">ZTEClash</h1>
 
+<p align="center"><strong>为 ZTEPlus 路由器设计的轻量级 Rust 分流插件</strong></p>
+
 <p align="center">
-  <strong>纯 Rust 零 GC 超轻 OpenClash 引擎 — 专为 ZTEPlus 路由器打造</strong><br/>
-  <a href="https://github.com/longwudf/zteplus-plugin-zteclash">github.com/longwudf/zteplus-plugin-zteclash</a> · 适配 <a href="https://github.com/MiohalationM/zteplus">MiohalationM/zteplus</a> · <a href="https://github.com/longwudf/rustclash">OpenWrt 通用版 (RustClash)</a>
+  <a href="https://github.com/longwudf/zteplus-plugin-zteclash/releases/latest">下载插件</a> ·
+  <a href="docs/guide.md">安装与使用</a> ·
+  <a href="https://github.com/longwudf/zteplus-plugin-zteclash/raw/refs/heads/main/docs/media/demo.mp4">演示视频（MP4）</a>
 </p>
 
----
+ZTEClash 把代理设置接入中兴路由器的 ZTEPlus 管理后台。你可以让客厅电视和家庭存储保持直连，同时让书房电脑按域名规则选择出口。
 
-## v1.0.1 使用说明
+![ZTEClash 运行状态，展示当前出口、订阅用量和流量曲线](docs/media/overview.png)
 
-暂停分流后，新的 DNS 查询不再分配 Fake-IP，仍有映射的旧地址可走直连。健康检查会分别探测 DNS 的 UDP、TCP 处理循环和透明转发循环。它不检测外网可达性。
+<details>
+<summary><strong>▶ 展开观看 19 秒演示</strong> · 切换代理节点，为客厅电视设置直连</summary>
 
-透明转发仅覆盖 IPv4 TCP 的 Fake-IP 地址段和指定网段。内置 GEOIP 使用精简网段表，规则与协议兼容范围以实测为准。请先备份配置。
+![切换代理节点，为客厅电视设置直连](docs/media/preview.gif)
 
-## 项目简介
+[下载带中文字幕的 MP4](https://github.com/longwudf/zteplus-plugin-zteclash/raw/refs/heads/main/docs/media/demo.mp4)
 
-**ZTEClash** 是面向 [MiohalationM/zteplus](https://github.com/MiohalationM/zteplus)（中兴 BE3600 / BE5100 / BE6800 / BE7200 等 ARM64 路由器）的纯 Rust 第三方 OpenClash 插件。
+</details>
 
-> 如果你使用的是 **OpenWrt** 路由器，请移步通用版仓库 👉 **[longwudf/rustclash](https://github.com/longwudf/rustclash)**。
+## 分流与节点管理
 
-| 特性 | 表现 |
-|---|---|
-| **实现语言** | 100% Pure Rust (`aarch64-unknown-linux-musl` 静态编译，零 C 依赖、零 GC) |
-| **安装包体积** | 约 **1.92 MiB** |
-| **运行时内存** | 单线程 Tokio，实际占用随订阅、规则和连接数变化 |
-| **Web 管理界面** | 采用 OpenClash 风格的 LuCI 现代界面与官方中文术语，严格遵循 ZTEPlus CSP 与亮/暗主题联动 |
-| **深度宿主集成** | 动态零冲突端口、`healthcheck`、`reload: sighup`、`host_api` 实时摘要与设备列表直连联动、`mcp.expose_status` |
+- **按设备分流**　从在线设备列表选择手机、电脑或电视，按 MAC 或 IP 指定直连、代理或拦截。
+- **管理节点**　导入 Clash 配置或订阅，按地区和协议查找节点，手动切换或让策略组自动选择。
+- **查看运行状态**　在 ZTEPlus 中查看流量曲线、当前出口和 DNS 统计，也可以从设备列表进入分流设置。
 
-## 核心功能
+| 策略组与节点 | 设备分流 |
+| :---: | :---: |
+| [![ZTEClash 策略组与节点](docs/media/groups.png)](docs/media/groups.png) | [![电视与家庭存储的直连规则](docs/media/devices.png)](docs/media/devices.png) |
 
-- **多协议出站**：`DIRECT`、`REJECT`、`REJECT-DROP`、`Shadowsocks` (AEAD & **SS-2022 BLAKE3** + `obfs`/`v2ray-plugin`)、`Trojan`、`VMess` (AEAD)、`VLESS`、`AnyTLS`（连接池 + 指纹绑定 + PEM 试连）、`Hysteria2`（QUIC + **端口跳跃**）、`TUIC v5`、`SOCKS5`、`HTTP`、`dialer-proxy` 链式代理。
-- **传输层**：TCP、TLS 1.3/1.2、WebSocket、HTTP/2、gRPC、XHTTP、QUIC。
-- **策略组与规则**：`select`、`url-test`、`fallback`、`load-balance`；常用 Clash 规则 + 内置 MetaCubeX `.mrs` 懒加载 + 远程 `Rule-Providers`（支持 GitHub CDN 加速）。
-- **DNS / 嗅探 / 流量控制**：Fake-IP（黑名单/白名单模式）、DoH、`nameserver-policy`、自定义 Hosts、TLS SNI / HTTP Host 嗅探、局域网黑白名单与单设备 MAC/IP 直连分流、仅代理常用端口与 WAN 目标绕过。
-- **诊断与导出**：IP 归属双路检测、网站连通性检测、流媒体解锁检测、DNS 诊断、规则模拟、PAC 配置生成（`/proxy.pac`）、Clash YAML 导出、Clash External Controller API。
+<sub>截图和视频使用示例数据，节点延迟与流量仅用于展示界面。</sub>
 
-## 从源码构建 `.rpkg`
+适用于运行 [ZTEPlus](https://github.com/MiohalationM/zteplus) 2.2.0 及以上版本的兼容 ARM64 路由器。透明转发范围为指定 IPv4 网段的 TCP 流量。
 
-前置依赖：Rust (`aarch64-unknown-linux-musl` + `rust-lld`)、Node.js、`xz`、以及 ZTEPlus 官方 `rpkg` 工具（放到 `scripts/rpkg.exe`）。
-
-```powershell
-.\scripts\pack.ps1
-```
-
-产物位于 `dist/zteclash-1.0.1-arm64.rpkg`、`dist/zteclash.pub` 与 `dist/SHA256SUMS.txt`。
-
-## 安装
-
-1. 登录 ZTEPlus Web 管理后台 → **插件中心**；
-2. 上传 `zteclash-1.0.1-arm64.rpkg` 并启用；
-3. 进入菜单栏 **ZTEClash** 导入订阅即可使用。
-
-## 开源协议
-
-[MIT License](LICENSE) © [longwudf](https://github.com/longwudf)
+[使用指南](docs/guide.md) · [OpenWrt 版 RustClash](https://github.com/longwudf/rustclash) · [MIT 许可证](LICENSE)
