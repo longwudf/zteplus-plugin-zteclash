@@ -20,7 +20,7 @@
 | 特性 | 表现 |
 |---|---|
 | **实现语言** | 100% Pure Rust (`aarch64-unknown-linux-musl` 静态编译，零 C 依赖、零 GC) |
-| **安装包体积** | 约 **1.92 MiB**（RPKG v1.2 `xz_runtime` 原子解压，严格低于 8 MB 上限） |
+| **安装包体积** | 约 **1.92 MiB** |
 | **运行时内存** | 路由器实测常驻 RSS 约 **4.3 MiB**（单线程 Tokio，告别 Go GC 28+ MiB 内存压力） |
 | **Web 管理界面** | 1:1 复刻 OpenClash LuCI 现代界面与官方中文术语，严格遵循 ZTEPlus CSP 与亮/暗主题联动 |
 | **深度宿主集成** | 动态零冲突端口、`healthcheck`、`reload: sighup`、`host_api` 实时摘要与设备列表直连联动、`mcp.expose_status` |
