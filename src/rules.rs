@@ -706,3 +706,37 @@ pub fn match_wildcard(pattern: &str, domain: &str) -> bool {
 }
 
 pub fn _unused_ip_imports(_: (Ipv4Addr, Ipv6Addr)) {}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    #[test]
+    fn mode_preset_and_dns_follow_the_same_policy() {
+        let mut cfg = AppConfig::default();
+        cfg.enabled = true;
+        for (mode, preset, proxy) in [
+            (RunMode::Direct, RulePreset::BypassCn, [false, false, false]),
+            (RunMode::Global, RulePreset::Community, [true, true, true]),
+            (RunMode::Rule, RulePreset::BypassCn, [false, true, true]),
+            (RunMode::Rule, RulePreset::Community, [false, true, false]),
+            (RunMode::Rule, RulePreset::Global, [true, true, true]),
+            (RunMode::Rule, RulePreset::Custom, [false, false, false]),
+        ] {
+            cfg.mode = mode;
+            cfg.rules.preset = preset;
+            let rules = RuleEngine::compile(&cfg, HashMap::new());
+            assert_eq!(cfg.active_target() == "DIRECT", mode == RunMode::Direct);
+            for (host, expected) in ["www.baidu.com", "www.google.com", "unlisted-demo.example.org"].into_iter().zip(proxy) {
+                let d = rules.evaluate(host, None, 443, None, None);
+                assert_eq!(d.is_proxy, expected, "{mode:?} {preset:?} {host} {d:?}");
+                assert_eq!(rules.should_fake_ip(host), expected);
+            }
+            assert!(!rules.should_fake_ip("localhost"));
+        }
+        cfg.enabled = false;
+        cfg.mode = RunMode::Global;
+        assert_eq!(cfg.active_target(), "DIRECT");
+        assert!(!RuleEngine::compile(&cfg, HashMap::new()).should_fake_ip("www.google.com"));
+    }
+}

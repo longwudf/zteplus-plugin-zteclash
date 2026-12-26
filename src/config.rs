@@ -624,6 +624,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// The default path displayed by the transparent proxy dashboard.
+    pub fn active_target(&self) -> &str {
+        if !self.enabled || self.mode == RunMode::Direct {
+            "DIRECT"
+        } else {
+            &self.default_group
+        }
+    }
+
     pub fn all_nodes(&self) -> Vec<&Node> {
         let mut out = Vec::new();
         for src in &self.sources {

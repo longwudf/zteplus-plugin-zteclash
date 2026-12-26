@@ -27,7 +27,7 @@
     <div class="oc-brand">
       <img src="./icon.svg" alt="ZTEClash" />
       <h1>ZTEClash</h1>
-      <span class="badge blue" id="coreVer">v1.0.1</span>
+      <span class="badge blue" id="coreVer">v1.0.2</span>
       <span class="badge amber">Pure Rust</span>
     </div>
     <div class="row fwrap">
@@ -127,12 +127,14 @@
       <!-- Row 3: Official OpenClash Area Bypass + Sniffer + IPv6 + Games -->
       <div class="card-row dual-cards">
         <div class="sub-card">
-          <div class="card-title">区域绕过</div>
+          <div class="card-title">分流预设 <small>选择后进入规则模式</small></div>
           <div class="oc-radio" id="areaBypassSeg">
             <button data-area="bypass_cn" aria-pressed="false">大陆</button>
             <button data-area="community" aria-pressed="true">海外</button>
             <button data-area="global" aria-pressed="false">关闭</button>
+            <button data-area="custom" aria-pressed="false">自定义</button>
           </div>
+          <small id="areaHint" role="status"></small>
         </div>
         <div class="sub-card">
           <div class="card-title">域名嗅探 / 过滤</div>

@@ -19,7 +19,7 @@
             body: JSON.stringify(body),
           }
         : { method: "GET" };
-    const resp = await fetch(url, opts);
+    const resp = await fetch(url, { ...opts, cache: "no-store" });
     const text = await resp.text();
     let data = {};
     try {
@@ -160,9 +160,98 @@
     return opts.join("");
   }
 
+  // Keep confirmed state separate from queued clicks. Earlier replies must never
+  // paint over a later choice, even if the router is still writing the config.
+  const pending = [];
+  let overviewEpoch = 0;
+  let statusRequest = 0;
+  const presetHelp = {
+    bypass_cn: "大陆域名直连，其余域名代理",
+    community: "海外列表内域名代理，其余直连",
+    global: "关闭区域绕过，默认代理所有域名",
+    custom: "使用自定义规则，未命中时直连",
+  };
+
+  function paintControls() {
+    if (!state) return;
+    const v = Object.assign({
+      mode: state.mode, enabled: state.enabled, preset: state.rules.preset,
+      fake_ip: state.dns.fake_ip, filter_ipv6: state.dns.filter_ipv6,
+      sniff_enabled: state.sniff.enabled, direct_games: state.rules.direct_games,
+    }, ...pending.map((item) => item.body));
+    $("swCore").checked = v.enabled;
+    $("qSniff").checked = v.sniff_enabled;
+    $("qFilterV6").checked = v.filter_ipv6;
+    $("qDirectGames").checked = v.direct_games;
+    for (const [id, key, value] of [
+      ["opModeSeg", "op", v.fake_ip ? "fakeip" : "redir"],
+      ["proxyModeSeg", "mode", v.mode],
+      ["areaBypassSeg", "area", v.mode === "rule" ? v.preset : null],
+    ]) {
+      for (const b of $(id).querySelectorAll("button")) {
+        b.setAttribute("aria-pressed", String(b.dataset[key] === value));
+      }
+    }
+    const hasMatch = state.rules.custom_rules?.some((r) => r.kind?.toUpperCase() === "MATCH");
+    const note = v.mode !== "rule" ? "点击预设将切回规则模式"
+      : hasMatch ? "自定义 MATCH 优先，预设可能不会命中"
+      : v.preset === "community" && !state.rules.builtin_proxy_list ? "内置列表已停用，可在规则设置中开启"
+      : presetHelp[v.preset];
+    $("areaHint").textContent = (pending.length ? "保存中… " : !v.enabled ? "核心未运行，已保存的设置在启动后生效。 " : "") + note;
+    $("areaBypassSeg").setAttribute("aria-busy", String(pending.length > 0));
+  }
+
+  function acceptOverview(data) {
+    if (!data.ok || !data.mode || !data.preset) throw new Error("未收到分流状态，请检查核心版本");
+    // Only synchronize changed settings, leaving unrelated form drafts intact.
+    for (const [obj, key, field, id] of [
+      [state.rules, "preset", "preset", "rulePreset"],
+      [state.rules, "direct_games", "direct_games", "ruleDirectGames"],
+      [state.sniff, "enabled", "sniff_enabled", "sniffEnabled"],
+      [state.dns, "fake_ip", "fake_ip", "dnsFakeIp"],
+      [state.dns, "filter_ipv6", "filter_ipv6", "dnsFilterV6"],
+    ]) {
+      if (obj[key] === data[field]) continue;
+      obj[key] = data[field];
+      $(id)[field === "preset" ? "value" : "checked"] = data[field];
+    }
+    for (const k of ["enabled", "mode", "serial", "active_exit", "active_chain"]) state[k] = data[k];
+    renderOverview();
+  }
+
+  async function syncOverview() {
+    const epoch = overviewEpoch;
+    const data = await api("overview");
+    if (epoch === overviewEpoch && !pending.length) {
+      overviewEpoch++;
+      acceptOverview(data);
+    }
+  }
+
+  async function changeOverview(endpoint, body, message) {
+    if (!state) return toast("正在载入配置，请稍后重试", "err");
+    pending.push({ endpoint, body, message });
+    overviewEpoch++;
+    paintControls();
+    if (pending.length > 1) return;
+    while (pending.length) {
+      const item = pending[0];
+      try {
+        acceptOverview(await api(item.endpoint, item.body));
+        if (pending.length === 1) toast(state.enabled || item.endpoint === "toggle" ? item.message : "已保存，启动核心后生效");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        pending.shift();
+        overviewEpoch++;
+        paintControls();
+      }
+    }
+  }
+
   function renderOverview() {
     if (!state) return;
-    $("coreVer").textContent = "v" + (state.version || "1.0.1");
+    $("coreVer").textContent = "v" + (state.version || "1.0.2");
     $("hdrMeta").textContent = `${state.profile}档 (${state.slot_capacity} 槽) · 上游 DNS ${state.upstream_dns} · CA ${state.roots_loaded ? "已加载" : "内置"}`;
     const modeZh = state.mode === "global" ? "全局模式" : state.mode === "direct" ? "直连模式" : "规则模式";
     $("annText").textContent = state.enabled
@@ -170,24 +259,9 @@
       : "ZTEClash 未运行（当前全屋直连）";
     $("annChain").textContent = (state.active_chain || ["DIRECT"]).join(" → ");
 
-    $("swCore").checked = !!state.enabled;
+    paintControls();
     $("coreStatus").textContent = state.enabled ? "运行中" : "未运行";
     $("coreStatus").className = "oc-state " + (state.enabled ? "on" : "off");
-
-    $("opModeSeg").querySelectorAll("button").forEach((b) => {
-      b.setAttribute("aria-pressed", String((b.dataset.op === "fakeip") === !!state.dns.fake_ip));
-    });
-    $("proxyModeSeg").querySelectorAll("button").forEach((b) => {
-      b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode));
-    });
-    const curArea = state.rules.preset === "bypass_cn" ? "bypass_cn" : state.rules.preset === "community" ? "community" : "global";
-    $("areaBypassSeg").querySelectorAll("button").forEach((b) => {
-      b.setAttribute("aria-pressed", String(b.dataset.area === curArea));
-    });
-
-    $("qSniff").checked = !!state.sniff.enabled;
-    $("qFilterV6").checked = !!state.dns.filter_ipv6;
-    $("qDirectGames").checked = !!state.rules.direct_games;
 
     $("ovNodeCnt").textContent = `${(state.nodes || []).length} 节点`;
     $("ovExit").textContent = state.active_exit || "DIRECT";
@@ -745,7 +819,10 @@
   }
 
   async function loadStatus() {
+    const request = ++statusRequest;
     const data = await api("status");
+    if (request !== statusRequest || (state && data.serial < state.serial)) return;
+    overviewEpoch++;
     const prevLats = state?._latencies || {};
     state = data;
     state._latencies = prevLats;
@@ -760,6 +837,7 @@
     try {
       const wantConns = forceDetails || (activeTab === "panel" && activeSub.panel === "p-conns");
       const m = await api("metrics" + (wantConns ? "?details=1" : ""));
+      if (state && m.serial > state.serial && !pending.length) await syncOverview();
       if (state && m.latencies) Object.assign(state._latencies, m.latencies);
       const last = m.history && m.history.length ? m.history[m.history.length - 1] : { up: 0, down: 0 };
       $("stDown").textContent = fmtBytes(last.down) + "/s";
@@ -836,16 +914,7 @@
     });
 
     // Overview Controls
-    $("swCore").onchange = async (ev) => {
-      try {
-        await api("toggle", { enabled: ev.target.checked });
-        toast(ev.target.checked ? "ZTEClash 已启动" : "ZTEClash 已停止");
-        await loadStatus();
-      } catch (err) {
-        ev.target.checked = !ev.target.checked;
-        toast(err.message, "err");
-      }
-    };
+    $("swCore").onchange = (ev) => changeOverview("toggle", { enabled: ev.target.checked }, ev.target.checked ? "核心已启动" : "核心已停止");
     const doReload = async () => {
       try {
         await api("reload", {});
@@ -866,42 +935,18 @@
     $("btnQuickUpdate").onclick = doRefreshCurrentSub;
     $("btnSubRefresh").onclick = doRefreshCurrentSub;
 
-    $("opModeSeg").addEventListener("click", async (e) => {
-      const b = e.target.closest("button[data-op]");
-      if (!b) return;
-      try {
-        await api("quick", { fake_ip: b.dataset.op === "fakeip" });
-        toast("运行模式已切换至 " + b.textContent);
-        await loadStatus();
-      } catch (err) { toast(err.message, "err"); }
-    });
-    $("proxyModeSeg").addEventListener("click", async (e) => {
-      const b = e.target.closest("button[data-mode]");
-      if (!b) return;
-      try {
-        await api("mode", { mode: b.dataset.mode });
-        toast("代理模式已切换至 " + b.textContent);
-        await loadStatus();
-      } catch (err) { toast(err.message, "err"); }
-    });
-    $("areaBypassSeg").addEventListener("click", async (e) => {
-      const b = e.target.closest("button[data-area]");
-      if (!b) return;
-      try {
-        await api("quick", { preset: b.dataset.area });
-        toast("区域绕过已切换至 " + b.textContent);
-        await loadStatus();
-      } catch (err) { toast(err.message, "err"); }
-    });
-
+    for (const [id, key, endpoint, payload, label] of [
+      ["opModeSeg", "op", "quick", (v) => ({ fake_ip: v === "fakeip" }), "运行模式"],
+      ["proxyModeSeg", "mode", "mode", (mode) => ({ mode }), "代理模式"],
+      ["areaBypassSeg", "area", "quick", (preset) => ({ mode: "rule", preset }), "规则模式 · 分流预设"],
+    ]) {
+      $(id).addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (b) changeOverview(endpoint, payload(b.dataset[key]), label + "已切换至 " + b.textContent);
+      });
+    }
     const quickToggle = (id, fn, msg) => {
-      $(id).onchange = async (ev) => {
-        try {
-          await api("quick", fn(ev.target.checked));
-          toast(msg);
-          await loadStatus();
-        } catch (err) { toast(err.message, "err"); }
-      };
+      $(id).onchange = (ev) => changeOverview("quick", fn(ev.target.checked), msg);
     };
     quickToggle("qSniff", (v) => ({ sniff_enabled: v }), "域名嗅探已更新");
     quickToggle("qFilterV6", (v) => ({ filter_ipv6: v }), "IPv6 过滤已更新");

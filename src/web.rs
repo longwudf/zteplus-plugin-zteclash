@@ -268,6 +268,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
 
     match (req.method.as_str(), req.path.as_str()) {
         // ---- Status & Metrics ----
+        ("GET", "/api/overview") => overview_response(state),
         ("GET", "/api/status") => build_status_json(state).await,
         ("GET", "/api/metrics") => {
             let details = req.query.get("details").map(|s| s == "1").unwrap_or(false);
@@ -307,7 +308,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                         "总开关",
                         if input.enabled { "已启用代理分流" } else { "已暂停代理分流" },
                     );
-                    ok_resp(serde_json::json!({"ok": true}))
+                    overview_response(state)
                 }
                 Err(e) => err_resp(e),
             }
@@ -333,7 +334,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     state
                         .telemetry
                         .log("切换", "运行模式", &format!("切换至 {}", input.mode.label()));
-                    ok_resp(serde_json::json!({"ok": true}))
+                    overview_response(state)
                 }
                 Err(e) => err_resp(e),
             }
@@ -848,6 +849,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
         ("POST", "/api/quick") => {
             #[derive(Deserialize)]
             struct In {
+                mode: Option<RunMode>,
                 fake_ip: Option<bool>,
                 preset: Option<crate::config::RulePreset>,
                 sniff_enabled: Option<bool>,
@@ -866,6 +868,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 return err_resp("参数无效");
             };
             let mut cfg = state.config.read().unwrap().clone();
+            if let Some(v) = input.mode { cfg.mode = v; }
             if let Some(v) = input.fake_ip { cfg.dns.fake_ip = v; }
             if let Some(v) = input.preset { cfg.rules.preset = v; }
             if let Some(v) = input.sniff_enabled { cfg.sniff.enabled = v; }
@@ -880,7 +883,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             if let Some(i) = input.urltest_interval { cfg.urltest_interval = i.min(86400); }
             if let Some(ua) = input.global_ua { cfg.global_ua = ua.trim().to_string(); }
             match state.apply_config(cfg, true) {
-                Ok(()) => ok_resp(serde_json::json!({"ok": true})),
+                Ok(()) => overview_response(state),
                 Err(e) => err_resp(e),
             }
         }
@@ -917,8 +920,8 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             } else {
                 !filter_matched
             };
-            let will_fake = dns_cfg.fake_ip && allow_fake && dec.is_proxy;
             let host_hit = dns_cfg.hosts.get(&domain).cloned();
+            let will_fake = host_hit.is_none() && dns_cfg.fake_ip && allow_fake && rules.should_fake_ip(&domain);
             let upstream_res = crate::netutil::dns_query_simple(state.upstream_dns, &domain, 1).await;
             let ms = started.elapsed().as_millis() as u64;
             let ips: Vec<String> = upstream_res
@@ -1338,7 +1341,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
 
         // ---- Clash / Mihomo External Controller Compatible API ----
         ("GET", "/version") => ok_resp(serde_json::json!({
-            "version": "ZTEClash 1.0.1",
+            "version": "ZTEClash 1.0.2",
             "meta": true,
             "premium": true,
         })),
@@ -1426,13 +1429,33 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
     }
 }
 
+// Avoid waiting for host inventory or reloading all editor drafts on a quick change.
+fn overview_response(state: &Arc<AppState>) -> (u16, serde_json::Value) {
+    let cfg = state.config.read().unwrap();
+    let pm = state.proxies.read().unwrap();
+    let (exit, chain) = pm.resolve(cfg.active_target(), "");
+    ok_resp(serde_json::json!({
+        "ok": true,
+        "serial": state.serial.load(Ordering::Relaxed),
+        "mode": cfg.mode,
+        "enabled": cfg.enabled,
+        "preset": cfg.rules.preset,
+        "direct_games": cfg.rules.direct_games,
+        "fake_ip": cfg.dns.fake_ip,
+        "filter_ipv6": cfg.dns.filter_ipv6,
+        "sniff_enabled": cfg.sniff.enabled,
+        "active_exit": exit.name(),
+        "active_chain": chain,
+    }))
+}
+
 async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
     let host_devices = crate::telemetry::fetch_host_devices().await;
     let arp_map = state.arp.snapshot();
     let cfg = state.config.read().unwrap().clone();
     let pm = state.proxies.read().unwrap().clone();
     let lats = pm.get_latencies();
-    let (active_ob, active_chain) = pm.resolve(&cfg.default_group, "");
+    let (active_ob, active_chain) = pm.resolve(cfg.active_target(), "");
 
     let sources_view: Vec<_> = cfg
         .sources
@@ -1485,7 +1508,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .collect();
 
     ok_resp(serde_json::json!({
-        "version": "1.0.1",
+        "version": "1.0.2",
         "engine": "ZTEClash Pure Rust (Zero-GC)",
         "enabled": cfg.enabled,
         "mode": cfg.mode,
@@ -1578,7 +1601,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     }
     let events = state.telemetry.get_events(0);
     let md = format!(
-        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.0.1 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
+        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.0.2 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
         state.profile_name,
         state.slot_capacity,
         cfg.mode.as_str(),
@@ -1605,7 +1628,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     serde_json::json!({
         "markdown": md,
         "json": {
-            "version": "1.0.1",
+            "version": "1.0.2",
             "profile": state.profile_name,
             "mode": cfg.mode.as_str(),
             "enabled": cfg.enabled,
@@ -1966,4 +1989,53 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
         y.push_str(&format!("  - MATCH,{}\n", cfg.default_group));
     }
     y
+}
+
+#[cfg(test)]
+mod overview_api_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn post(path: &str, body: Value) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            headers: HashMap::new(),
+            query: HashMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_click_updates_mode_rules_dns_and_disk_together() {
+        let dir = std::env::temp_dir().join(format!("overview-{}", random_hex(12)));
+        std::fs::create_dir(&dir).unwrap();
+        let state = AppState::init(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:53".parse().unwrap(),
+            dir.clone(),
+            dir.clone(),
+            String::new(),
+        );
+        let direct = post("/api/mode", json!({"mode":"direct"}));
+        assert_eq!(dispatch_api(&direct, &state).await.1["active_exit"], "DIRECT");
+        let start = post("/api/toggle", json!({"enabled":true}));
+        assert_eq!(dispatch_api(&start, &state).await.0, 200);
+        let before = overview_response(&state).1;
+        let change = post("/api/quick", json!({"mode":"rule","preset":"bypass_cn"}));
+        let (status, after) = dispatch_api(&change, &state).await;
+        assert_eq!(status, 200);
+        assert_eq!(after["mode"], "rule");
+        assert_eq!(after["preset"], "bypass_cn");
+        assert_eq!(after["serial"].as_i64().unwrap(), before["serial"].as_i64().unwrap() + 1);
+        assert!(state.dns.rules.read().unwrap().should_fake_ip("unlisted-demo.example.org"));
+        let invalid = post("/api/quick", json!({"mode":"direct","preset":"invalid"}));
+        assert_eq!(dispatch_api(&invalid, &state).await.0, 400);
+        assert_eq!(overview_response(&state).1, after);
+        let saved = crate::config::AppConfig::load_from(&state.config_path).unwrap();
+        assert_eq!(saved.mode, RunMode::Rule);
+        assert_eq!(saved.rules.preset, crate::config::RulePreset::BypassCn);
+        std::fs::remove_file(&state.config_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

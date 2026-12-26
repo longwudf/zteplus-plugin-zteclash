@@ -257,7 +257,7 @@ impl AppState {
                 let (enabled, mode, default_grp, active_exit) = {
                     let cfg = st2.config.read().unwrap();
                     let pm = st2.proxies.read().unwrap();
-                    let (ob, _) = pm.resolve(&cfg.default_group, "");
+                    let (ob, _) = pm.resolve(cfg.active_target(), "");
                     (
                         cfg.enabled,
                         cfg.mode.label().to_string(),
