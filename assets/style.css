@@ -1,0 +1,342 @@
+/* Authentic OpenClash LuCI Design System (oc-common.css + oc-client.css)
+ * Isolated under .oc to prevent ZTEPlus rpkg-theme.css cascade collisions */
+:root {
+  --oc-ico-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 8.3 7 10.7 11.5 5.3' fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --oc-ico-cross: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5.3 5.3 10.7 10.7 M10.7 5.3 5.3 10.7' fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round'/%3E%3C/svg%3E");
+  --bg-page: var(--bg, #f1f5f9);
+  --bg-white: var(--panel, #ffffff);
+  --bg-light: #f8fafc;
+  --text-primary: var(--text, #374151);
+  --text-secondary: var(--muted, #64748b);
+  --border-light: #e2e8f0;
+  --primary-color: #3b82f6;
+  --primary-hover: #2563eb;
+  --primary-a10: rgba(59, 130, 246, 0.10);
+  --primary-a20: rgba(59, 130, 246, 0.20);
+  --success-color: #059669;
+  --success-a12: rgba(5, 150, 105, 0.12);
+  --tip-color: #f59e0b;
+  --tip-a12: rgba(245, 158, 11, 0.13);
+  --error-color: #dc2626;
+  --error-a12: rgba(220, 38, 38, 0.12);
+  --violet: #7c3aed;
+  --violet-a15: rgba(124, 58, 237, 0.14);
+  --magenta: #d946ef;
+  --magenta-a15: rgba(217, 70, 239, 0.14);
+  --switch-off: #cbd5e1;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --radius-sm: 6px;
+  --radius-lg: 8px;
+}
+:root[data-theme="dark"] {
+  --bg-page: var(--bg, #0d1321);
+  --bg-white: var(--panel, #161f33);
+  --bg-light: #1c2740;
+  --text-primary: var(--text, #e5edf8);
+  --text-secondary: var(--muted, #94a3b8);
+  --border-light: #263450;
+  --switch-off: #334155;
+  --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.32);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body {
+  margin: 0; padding: 0; max-width: none;
+  background: var(--bg-page); color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13.5px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.oc { max-width: 1220px; margin: 0 auto; padding: 10px 14px 28px; }
+
+/* OpenClash LuCI Top Header & Underline Navigation */
+.oc-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 6px;
+}
+.oc-brand { display: flex; align-items: center; gap: 9px; }
+.oc-brand img { width: 30px; height: 30px; border-radius: 6px; }
+.oc-brand h1 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -0.01em; }
+.oc-nav {
+  display: flex; gap: 2px; overflow-x: auto;
+  border-bottom: 1px solid var(--border-light);
+  margin-bottom: 12px; padding: 0 2px;
+}
+.oc-nav button {
+  position: relative; display: inline-flex; align-items: center; gap: 6px;
+  border: none; background: transparent; color: var(--text-secondary);
+  padding: 9px 14px; font-size: 13.5px; font-weight: 650;
+  cursor: pointer; white-space: nowrap; transition: color 0.14s;
+}
+.oc-nav button svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.oc-nav button:hover, .oc-nav button[aria-pressed="true"] { color: var(--primary-color); }
+.oc-nav button[aria-pressed="true"]::after {
+  content: ""; position: absolute; left: 8px; right: 8px; bottom: 0;
+  height: 2.5px; border-radius: 2px 2px 0 0; background: var(--primary-color);
+}
+
+/* OpenClash LuCI Secondary Tabs */
+.oc-subnav {
+  display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px;
+  border-bottom: 1px solid var(--border-light); padding-bottom: 8px;
+}
+.oc-subnav button {
+  border: 1px solid var(--border-light); background: var(--bg-light); color: var(--text-secondary);
+  padding: 5px 12px; border-radius: var(--radius-sm); font-size: 12.5px; font-weight: 650; cursor: pointer;
+}
+.oc-subnav button:hover { border-color: var(--primary-color); color: var(--primary-color); }
+.oc-subnav button[aria-pressed="true"] {
+  background: var(--primary-color); border-color: var(--primary-color); color: #fff;
+}
+
+/* OpenClash Status Page Grid (1:1 status.htm) */
+.main-cards-container {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start;
+}
+.announcement-banner {
+  grid-column: 1 / 3;
+  background: linear-gradient(135deg, #1d4ed8 0%, #3b82f6 100%);
+  color: #fff; border-radius: var(--radius-lg); padding: 9px 14px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  font-size: 12.5px; font-weight: 600; box-shadow: var(--shadow-sm);
+}
+.announcement-banner svg { width: 15px; height: 15px; stroke: #fff; fill: none; stroke-width: 2; flex: none; }
+.main-card {
+  background: var(--bg-white); border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg); padding: 12px; box-shadow: var(--shadow-sm);
+  display: flex; flex-direction: column; gap: 9px; min-width: 0;
+}
+.card-row { display: flex; gap: 8px; min-width: 0; }
+.card-row.dual-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.card-row.stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.sub-card {
+  flex: 1; min-width: 0; background: var(--bg-light); border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm); padding: 9px 11px;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.card-title {
+  font-size: 12px; font-weight: 700; color: var(--text-secondary);
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+.card-value { font-size: 14px; font-weight: 800; color: var(--text-primary); line-height: 1.25; }
+
+/* OpenClash Circular Check/Cross Status Mark */
+.oc-state { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 750; }
+.oc-state::before {
+  content: ""; width: 16px; height: 16px; border-radius: 50%; flex: none;
+  background-repeat: no-repeat; background-position: center; background-size: 100% 100%;
+}
+.oc-state.on { color: var(--success-color); }
+.oc-state.on::before { background-color: var(--success-color); background-image: var(--oc-ico-check); }
+.oc-state.off { color: var(--error-color); }
+.oc-state.off::before { background-color: var(--error-color); background-image: var(--oc-ico-cross); }
+
+/* OpenClash Toggle Switch (isolated from rpkg-theme.css label rule) */
+.oc label.plugin-switch {
+  position: relative; display: inline-block; flex-direction: initial;
+  width: 44px; height: 24px; flex: none; gap: 0;
+}
+.oc label.plugin-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.plugin-slider {
+  position: absolute; cursor: pointer; inset: 0;
+  background: var(--switch-off); border-radius: 99px; transition: 0.2s;
+}
+.plugin-slider::before {
+  content: ""; position: absolute; height: 18px; width: 18px; left: 3px; bottom: 3px;
+  background: #fff; border-radius: 50%; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22); transition: 0.2s;
+}
+.plugin-switch input:checked + .plugin-slider { background: var(--primary-color); }
+.plugin-switch input:checked + .plugin-slider::before { transform: translateX(20px); }
+.oc label.plugin-switch.sm { width: 34px; height: 18px; }
+.oc label.plugin-switch.sm .plugin-slider::before { height: 12px; width: 12px; }
+.oc label.plugin-switch.sm input:checked + .plugin-slider::before { transform: translateX(16px); }
+
+/* OpenClash Square Icon Buttons (30x30) */
+.oc-ico-btn {
+  width: 30px; height: 30px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-light);
+  background: var(--bg-white); color: var(--text-primary); cursor: pointer;
+  transition: all 0.14s; box-shadow: var(--shadow-sm); flex: none;
+}
+.oc-ico-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.oc-ico-btn:hover:not(:disabled) { border-color: var(--primary-color); color: var(--primary-color); background: var(--primary-a10); }
+.oc-ico-btn.danger:hover:not(:disabled) { border-color: var(--error-color); color: var(--error-color); background: var(--error-a12); }
+
+/* OpenClash CBI Elevated Semantic Buttons (6px architectural corners) */
+.oc .oc-btn, .oc label.oc-btn, .oc a.oc-btn {
+  display: inline-flex; flex-direction: row; align-items: center; justify-content: center; gap: 5px;
+  height: 32px; padding: 0 13px; border-radius: var(--radius-sm);
+  font-size: 12.5px; font-weight: 650; cursor: pointer; white-space: nowrap; text-decoration: none;
+  border: 1px solid var(--border-light); background: var(--bg-white); color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05); transition: all 0.14s;
+}
+.oc .oc-btn:hover:not(:disabled), .oc label.oc-btn:hover, .oc a.oc-btn:hover { border-color: var(--primary-color); color: var(--primary-color); background: var(--primary-a10); }
+.oc .oc-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.oc .oc-btn.sm, .oc label.oc-btn.sm, .oc a.oc-btn.sm { height: 26px; padding: 0 9px; font-size: 11.5px; }
+.oc .oc-btn-blue {
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  border-color: #2563eb; color: #fff;
+}
+.oc .oc-btn-blue:hover:not(:disabled) { filter: brightness(1.07); color: #fff; }
+.oc .oc-btn-apply {
+  background: linear-gradient(180deg, #10b981 0%, #059669 100%);
+  border-color: #047857; color: #fff;
+}
+.oc .oc-btn-apply:hover:not(:disabled) { filter: brightness(1.07); color: #fff; }
+.oc .oc-btn-danger {
+  background: linear-gradient(180deg, #ef4444 0%, #dc2626 100%);
+  border-color: #b91c1c; color: #fff;
+}
+.oc .oc-btn-danger:hover:not(:disabled) { filter: brightness(1.07); color: #fff; }
+.oc .oc-btn-soft {
+  background: var(--primary-a10); border-color: var(--primary-a20); color: var(--primary-color);
+}
+.oc .oc-btn-soft:hover:not(:disabled) { background: var(--primary-a20); color: var(--primary-hover); }
+
+/* Quick Action 4-button row (1:1 status.htm) */
+.quick-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.quick-grid .oc-btn { width: 100%; height: 29px; padding: 0 6px; font-size: 12px; }
+
+/* OpenClash Checkmark Radio Group */
+.oc-radio { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; width: 100%; }
+.oc-radio button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 28px; padding: 0 6px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-light); background: var(--bg-white); color: var(--text-secondary);
+  font-size: 12px; font-weight: 650; cursor: pointer; transition: all 0.14s; white-space: nowrap;
+}
+.oc-radio button[aria-pressed="true"] {
+  border-color: var(--primary-color); background: var(--primary-a10); color: var(--primary-color);
+}
+.oc-radio button[aria-pressed="true"]::before {
+  content: ""; width: 12px; height: 12px; border-radius: 50%; flex: none;
+  background: var(--primary-color) var(--oc-ico-check) center/100% no-repeat;
+}
+
+/* OpenClash Striped Progress Bar */
+.oc-progress { height: 8px; border-radius: 4px; background: rgba(148, 163, 184, 0.24); overflow: hidden; }
+.oc-progress > i {
+  display: block; height: 100%; border-radius: 4px; transition: width 0.3s;
+  background-color: var(--success-color);
+  background-image: linear-gradient(45deg, rgba(255,255,255,0.24) 25%, transparent 25%, transparent 50%, rgba(255,255,255,0.24) 50%, rgba(255,255,255,0.24) 75%, transparent 75%, transparent);
+  background-size: 20px 20px;
+}
+.oc-progress.warn > i { background-color: var(--tip-color); }
+.oc-progress.crit > i { background-color: var(--error-color); }
+
+/* Panels, Grids, Badges */
+.panel {
+  background: var(--bg-white); border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg); padding: 14px 16px; box-shadow: var(--shadow-sm);
+}
+.row { display: flex; align-items: center; gap: 8px; }
+.between { justify-content: space-between; }
+.fwrap { flex-wrap: wrap; }
+.stack { display: flex; flex-direction: column; gap: 11px; }
+.stack-sm { display: flex; flex-direction: column; gap: 6px; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.check-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.check-cell {
+  display: flex; align-items: center; justify-content: space-between; gap: 5px;
+  padding: 5px 8px; border-radius: var(--radius-sm); background: var(--bg-white);
+  border: 1px solid var(--border-light); font-size: 12px; font-weight: 600;
+}
+.ip-box { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ip-item {
+  background: var(--bg-white); border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm); padding: 7px 9px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.oc .badge {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 4px;
+  font-size: 11px; font-weight: 700; background: var(--bg-light); color: var(--text-secondary);
+  border: 1px solid var(--border-light); white-space: nowrap;
+}
+.oc .badge.green { background: var(--success-a12); color: var(--success-color); border-color: transparent; }
+.oc .badge.blue { background: var(--primary-a10); color: var(--primary-color); border-color: transparent; }
+.oc .badge.amber { background: var(--tip-a12); color: var(--tip-color); border-color: transparent; }
+.oc .badge.red { background: var(--error-a12); color: var(--error-color); border-color: transparent; }
+.oc .badge.violet { background: var(--violet-a15); color: var(--violet); border-color: transparent; }
+.oc .badge.magenta { background: var(--magenta-a15); color: var(--magenta); border-color: transparent; }
+
+/* Strict Form Controls (higher specificity than ZTEPlus rpkg-theme.css!) */
+.oc input:not([type="checkbox"]):not([type="radio"]):not(.toggle),
+.oc select,
+.oc textarea {
+  width: 100%; padding: 6px 9px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-light); background: var(--bg-white); color: var(--text-primary);
+  font: inherit; font-size: 12.5px; outline: none;
+}
+.oc input:not([type="checkbox"]):not([type="radio"]):focus,
+.oc select:focus,
+.oc textarea:focus { border-color: var(--primary-color); box-shadow: 0 0 0 2px var(--primary-a20); }
+.oc textarea {
+  min-height: 64px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; resize: vertical;
+}
+.oc input[type="checkbox"] {
+  width: 15px; height: 15px; margin: 0; accent-color: var(--primary-color); cursor: pointer; flex: none;
+}
+.oc label.field {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 12px; font-weight: 650; color: var(--text-secondary);
+}
+.oc label.check {
+  display: inline-flex; flex-direction: row !important; align-items: center; gap: 6px;
+  cursor: pointer; font-size: 12.5px; color: var(--text-primary); white-space: nowrap;
+}
+.oc small, .oc .muted { color: var(--text-secondary); font-size: 12px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+.chart-box { width: 100%; height: 92px; border-radius: var(--radius-sm); background: var(--bg-white); border: 1px solid var(--border-light); overflow: hidden; }
+
+/* Proxy Group Wall */
+.grp-card { background: var(--bg-white); border: 1px solid var(--border-light); border-radius: var(--radius-lg); overflow: hidden; }
+.grp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 13px; cursor: pointer; user-select: none; }
+.grp-head:hover { background: var(--bg-light); }
+.grp-body { padding: 4px 12px 12px; border-top: 1px solid var(--border-light); }
+.node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; margin-top: 8px; }
+.node-grid.list-mode { grid-template-columns: 1fr; }
+.ncard {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border-light); background: var(--bg-light);
+  cursor: pointer; transition: border-color 0.12s;
+}
+.ncard:hover { border-color: var(--primary-color); }
+.ncard.active { border-color: var(--primary-color); background: var(--primary-a10); box-shadow: inset 3px 0 0 var(--primary-color); }
+.ncard-title { font-weight: 700; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ncard-act { border: none; background: transparent; color: var(--text-secondary); cursor: pointer; padding: 1px 4px; border-radius: 4px; font-size: 12px; }
+.ncard-act:hover { color: var(--primary-color); background: var(--bg-white); }
+
+/* Tables, Modal & Toast */
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border-light); white-space: nowrap; }
+th { color: var(--text-secondary); font-size: 11.5px; font-weight: 700; background: var(--bg-light); }
+td.wrap { white-space: normal; word-break: break-all; max-width: 280px; }
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 80; background: rgba(15, 23, 42, 0.55);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.modal-card {
+  width: 100%; max-width: 520px; background: var(--bg-white); border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg); padding: 16px; box-shadow: 0 18px 40px rgba(0, 0, 0, 0.25);
+}
+.toast {
+  position: fixed; top: 12px; right: 14px; z-index: 90; max-width: 420px;
+  padding: 9px 14px; border-radius: var(--radius-sm); font-size: 12.5px; font-weight: 650;
+  background: var(--bg-white); border: 1px solid var(--border-light);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.16);
+}
+.toast.ok { border-left: 4px solid var(--success-color); color: var(--success-color); }
+.toast.err { border-left: 4px solid var(--error-color); color: var(--error-color); }
+
+@media (max-width: 900px) {
+  .main-cards-container { grid-template-columns: 1fr; }
+  .announcement-banner { grid-column: 1; }
+  .card-row.stats-grid, .quick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .card-row.dual-cards, .grid2, .grid3, .grid4, .check-grid, .ip-box { grid-template-columns: 1fr; }
+  .oc { padding: 8px 8px 20px; }
+}

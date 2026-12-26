@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "id": "zteclash",
+  "name": "ZTEClash",
+  "version": "1.0.0",
+  "revision": 1,
+  "min_host_version": "2.2.0",
+  "author": "longwudf",
+  "homepage": "https://github.com/longwudf/zteplus-plugin-zteclash",
+  "description": "纯 Rust 超轻全屋代理与智能分流插件，支持多协议订阅、策略组测速与单设备直连。",
+  "icon": "assets/icon.svg",
+  "kind": "service",
+  "arch": "arm64",
+  "entry": "bin/zteclash",
+  "entry_mode": "xz_runtime",
+  "reload": "sighup",
+  "restart": "on_failure",
+  "memory_mb": 24,
+  "cpu_affinity": "non_cpu0",
+  "privileged": false,
+  "healthcheck": {
+    "http_path": "/health",
+    "interval_s": 30,
+    "timeout_s": 5,
+    "retries": 3
+  },
+  "host_api": [
+    "devices:read",
+    "network:read",
+    "summary:write"
+  ],
+  "network": {
+    "auto_dns_port": true,
+    "auto_redirect_tcp": true,
+    "redirect_cidrs": [
+      "198.18.0.0/16",
+      "91.108.56.0/22",
+      "91.108.4.0/22",
+      "91.108.8.0/22",
+      "91.108.16.0/22",
+      "91.108.12.0/22",
+      "149.154.160.0/20",
+      "91.105.192.0/23",
+      "91.108.20.0/22",
+      "185.76.151.0/24"
+    ],
+    "lan_ports": [
+      "7890/tcp"
+    ]
+  },
+  "web_ui": {
+    "auto_port": true,
+    "path": "/",
+    "mount": "menu",
+    "title": "ZTEClash",
+    "device_action": {
+      "label": "代理分流",
+      "path": "/#mac={mac}"
+    }
+  },
+  "mcp": {
+    "expose_status": true
+  }
+}

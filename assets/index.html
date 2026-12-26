@@ -1,0 +1,768 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ZTEClash · Pure Rust OpenClash</title>
+  <link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css" />
+  <link rel="stylesheet" href="./style.css" />
+  <script src="/api/v1/rpkg-sdk/bridge.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+<div id="toast" class="toast" hidden></div>
+
+<div id="summaryModal" class="modal-backdrop" hidden>
+  <div class="modal-card stack">
+    <div class="row between">
+      <strong>配置摘要</strong>
+      <button class="oc-btn sm" id="btnCloseSummary">关闭</button>
+    </div>
+    <div id="summaryBody" class="stack-sm"></div>
+  </div>
+</div>
+
+<div class="oc">
+  <header class="oc-top">
+    <div class="oc-brand">
+      <img src="./icon.svg" alt="ZTEClash" />
+      <h1>ZTEClash</h1>
+      <span class="badge blue" id="coreVer">v1.0.0</span>
+      <span class="badge amber">Pure Rust</span>
+    </div>
+    <div class="row fwrap">
+      <small id="hdrMeta">Pure Rust 零 GC · ZTEPlus 专用 OpenClash 引擎</small>
+      <a class="oc-btn sm" href="https://github.com/longwudf/zteplus-plugin-zteclash" target="_blank" rel="noopener noreferrer" title="访问 GitHub 仓库与使用说明">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.11.79-.25.79-.56v-2c-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.77.11 3.06.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.07.79 2.15v3.19c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Official OpenClash LuCI Underline Navigation -->
+  <nav class="oc-nav" id="mainTabs" aria-label="OpenClash 导航">
+    <button data-tab="overview" aria-pressed="true">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+      <span>运行状态</span>
+    </button>
+    <button data-tab="panel">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18"/></svg>
+      <span>控制面板</span>
+    </button>
+    <button data-tab="settings">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
+      <span>插件设置</span>
+    </button>
+    <button data-tab="overwrite">
+      <svg viewBox="0 0 24 24"><path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z"/></svg>
+      <span>覆写设置</span>
+    </button>
+    <button data-tab="subscribe">
+      <svg viewBox="0 0 24 24"><path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.5"/></svg>
+      <span>配置订阅</span>
+    </button>
+    <button data-tab="config">
+      <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h4"/></svg>
+      <span>配置管理</span>
+    </button>
+    <button data-tab="logs">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+      <span>运行日志</span>
+    </button>
+  </nav>
+
+  <!-- ==================== 1. 运行状态 (1:1 status.htm) ==================== -->
+  <section id="tab-overview" class="main-cards-container">
+    <div class="announcement-banner">
+      <div class="row">
+        <svg viewBox="0 0 24 24"><path d="M3 11v2a1 1 0 0 0 1 1h3l5 4V6L7 10H4a1 1 0 0 0-1 1zM16 9a5 5 0 0 1 0 6M19 6a9 9 0 0 1 0 12"/></svg>
+        <span id="annText">正在收集数据...</span>
+      </div>
+      <span id="annChain" class="mono"></span>
+    </div>
+
+    <!-- Left Main Card -->
+    <div class="main-card">
+      <!-- Row 1: Running Status -->
+      <div class="card-row">
+        <div class="sub-card">
+          <div class="card-title">
+            <span>运行状态</span>
+            <small id="coreUptime">运行 —</small>
+          </div>
+          <div class="row between fwrap">
+            <span id="coreStatus" class="oc-state off">正在收集数据...</span>
+            <div class="row">
+              <button class="oc-ico-btn" id="btnReloadCore" title="重启 / 重载核心">
+                <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+              </button>
+              <label class="plugin-switch" title="启动或停止 OpenClash">
+                <input type="checkbox" id="swCore" />
+                <span class="plugin-slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 2: Running Mode & Proxy Mode -->
+      <div class="card-row dual-cards">
+        <div class="sub-card">
+          <div class="card-title">运行模式</div>
+          <div class="oc-radio" id="opModeSeg">
+            <button data-op="fakeip" aria-pressed="true">Fake-IP</button>
+            <button data-op="redir" aria-pressed="false">Redir-Host</button>
+          </div>
+        </div>
+        <div class="sub-card">
+          <div class="card-title">代理模式</div>
+          <div class="oc-radio" id="proxyModeSeg">
+            <button data-mode="rule" aria-pressed="true">规则</button>
+            <button data-mode="global" aria-pressed="false">全局</button>
+            <button data-mode="direct" aria-pressed="false">直连</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 3: Official OpenClash Area Bypass + Sniffer + IPv6 + Games -->
+      <div class="card-row dual-cards">
+        <div class="sub-card">
+          <div class="card-title">区域绕过</div>
+          <div class="oc-radio" id="areaBypassSeg">
+            <button data-area="bypass_cn" aria-pressed="false">大陆</button>
+            <button data-area="community" aria-pressed="true">海外</button>
+            <button data-area="global" aria-pressed="false">关闭</button>
+          </div>
+        </div>
+        <div class="sub-card">
+          <div class="card-title">域名嗅探 / 过滤</div>
+          <div class="row between fwrap">
+            <label class="check"><input type="checkbox" id="qSniff" />域名嗅探</label>
+            <label class="check"><input type="checkbox" id="qFilterV6" />禁止 IPv6</label>
+            <label class="check"><input type="checkbox" id="qDirectGames" />游戏直连</label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 4: Config File -->
+      <div class="card-row">
+        <div class="sub-card">
+          <div class="card-title">
+            <span>配置文件</span>
+            <div class="row">
+              <button class="oc-ico-btn" id="btnSubRefresh" title="更新配置" hidden>
+                <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+              </button>
+              <button class="oc-ico-btn" id="btnConfigSummary" title="配置摘要">
+                <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+              </button>
+              <button class="oc-ico-btn" id="btnGoSubscribe" title="配置订阅">
+                <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+            </div>
+          </div>
+          <select id="ovSubSelect"></select>
+          <div class="oc-progress" id="ovQuotaBar"><i id="ovQuotaFill" style="width:0%"></i></div>
+          <small id="ovQuotaText">尚未导入配置文件，请前往「配置订阅」添加。</small>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Main Card -->
+    <div class="main-card">
+      <!-- Row 1: Control Panel & Mix Proxy (with Copy & PAC buttons) -->
+      <div class="card-row dual-cards">
+        <div class="sub-card">
+          <div class="card-title"><span>控制面板</span><span id="ovNodeCnt" class="badge blue">0 节点</span></div>
+          <div class="row between fwrap">
+            <strong id="ovExit" style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:130px">DIRECT</strong>
+            <div class="row">
+              <button class="oc-ico-btn" id="btnCopyApi" title="复制外部控制地址">
+                <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+              <button class="oc-btn oc-btn-blue sm" id="btnOpenPanel">打开面板</button>
+            </div>
+          </div>
+        </div>
+        <div class="sub-card">
+          <div class="card-title"><span>混合代理</span><label class="plugin-switch sm"><input type="checkbox" id="qMixed" /><span class="plugin-slider"></span></label></div>
+          <div class="row between fwrap">
+            <span class="mono" id="ovMixAddr">—</span>
+            <div class="row">
+              <button class="oc-ico-btn" id="btnCopyMix" title="复制地址">
+                <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+              <button class="oc-ico-btn" id="btnGetPac" title="获取 PAC 配置">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 2: Quick Action (1:1 status.htm) -->
+      <div class="card-row">
+        <div class="sub-card">
+          <div class="card-title">快捷操作</div>
+          <div class="quick-grid">
+            <button class="oc-btn sm" id="btnQuickKillConns">断开全部连接</button>
+            <button class="oc-btn sm" id="btnQuickReload">重载核心配置</button>
+            <button class="oc-btn sm" id="btnQuickFlushDns">清理 DNS 缓存</button>
+            <button class="oc-btn oc-btn-soft sm" id="btnQuickUpdate">更新配置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 3: Statistics (1:1 status.htm 8-tile Cards + Chart toggle) -->
+      <div class="card-row">
+        <div class="sub-card">
+          <div class="card-title">
+            <span>运行数据</span>
+            <div class="row">
+              <button class="oc-btn oc-btn-soft sm" id="btnViewCards">卡片</button>
+              <button class="oc-btn sm" id="btnViewChart">曲线</button>
+            </div>
+          </div>
+          <div id="statsCardsPane" class="card-row stats-grid">
+            <div class="ip-item"><small>上传</small><strong id="stUp" style="color:var(--success-color)">0 B/s</strong></div>
+            <div class="ip-item"><small>下载</small><strong id="stDown" style="color:var(--primary-color)">0 B/s</strong></div>
+            <div class="ip-item"><small>总上传</small><strong id="stUpTot">0 B</strong></div>
+            <div class="ip-item"><small>总下载</small><strong id="stDownTot">0 B</strong></div>
+            <div class="ip-item"><small>连接数</small><strong id="stConn">0</strong></div>
+            <div class="ip-item"><small>内存</small><strong id="stRss" style="color:var(--success-color)">—</strong></div>
+            <div class="ip-item"><small>系统负载</small><strong id="stLoad">0.00</strong></div>
+            <div class="ip-item"><small>Fake-IP</small><strong id="stFake">0</strong></div>
+          </div>
+          <div id="statsChartPane" hidden>
+            <div id="speedChart" class="chart-box"></div>
+            <small id="stDns">DNS 代理 0 / 直连 0</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 4: Network Check Module (My IP / Website / Streaming Unlock) -->
+      <div class="card-row">
+        <div class="sub-card">
+          <div class="card-title">
+            <div class="row" id="ovCheckTabs">
+              <button class="oc-btn oc-btn-soft sm" data-chk="ip" aria-pressed="true">IP 归属</button>
+              <button class="oc-btn sm" data-chk="site" aria-pressed="false">网站访问</button>
+              <button class="oc-btn sm" data-chk="stream" aria-pressed="false">流媒体解锁</button>
+            </div>
+            <button class="oc-btn oc-btn-blue sm" id="btnRunCheck">开始检测</button>
+          </div>
+          <div id="chkPane-ip" class="ip-box">
+            <div class="ip-item">
+              <small>国内直连 IP (DIRECT)</small>
+              <strong id="ipDirect" class="mono">点击「开始检测」</strong>
+              <small id="ipDirectGeo">—</small>
+            </div>
+            <div class="ip-item">
+              <small>代理出口 IP (<span id="ipProxyExit">PROXY</span>)</small>
+              <strong id="ipProxy" class="mono">点击「开始检测」</strong>
+              <small id="ipProxyGeo">—</small>
+            </div>
+          </div>
+          <div id="chkPane-site" class="check-grid" hidden>
+            <div class="check-cell"><span>百度</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>淘宝</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>GitHub</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>Google</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>YouTube</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>OpenAI</span><span class="badge">待测</span></div>
+          </div>
+          <div id="chkPane-stream" class="grid2" hidden>
+            <div class="check-cell"><span>Netflix</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>ChatGPT</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>YouTube</span><span class="badge">待测</span></div>
+            <div class="check-cell"><span>Disney+</span><span class="badge">待测</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 2. 控制面板 ==================== -->
+  <section id="tab-panel" class="panel stack" hidden>
+    <div class="oc-subnav" id="panelSubTabs">
+      <button data-sub="p-groups" aria-pressed="true">策略组与节点</button>
+      <button data-sub="p-conns">实时连接 (<span id="connTabCnt">0</span>)</button>
+    </div>
+
+    <div id="sub-p-groups" class="stack">
+      <div class="row between fwrap">
+        <div class="row fwrap" style="flex:1">
+          <input id="proxySearch" type="search" placeholder="搜索节点、地区或协议..." style="max-width:230px" />
+          <select id="proxySort" style="width:115px">
+            <option value="default">原始顺序</option>
+            <option value="latency">延迟升序</option>
+            <option value="name">名称排序</option>
+          </select>
+          <label class="check"><input id="proxyAvailOnly" type="checkbox" />仅可用</label>
+          <label class="check"><input id="proxyFavOnly" type="checkbox" />收藏 ★</label>
+          <label class="check"><input id="proxyListMode" type="checkbox" />列表</label>
+        </div>
+        <div class="row fwrap">
+          <button class="oc-btn sm" id="btnClearDelay">清除延迟</button>
+          <button class="oc-btn sm" id="btnExpandAll">展开/收起</button>
+          <button class="oc-btn oc-btn-blue sm" id="btnAddGroup">+ 新建策略组</button>
+        </div>
+      </div>
+
+      <div id="groupEditor" class="sub-card stack" hidden>
+        <div class="row between"><strong id="grpEditTitle">新建策略组</strong><button class="oc-btn sm" id="btnCancelGroup">取消</button></div>
+        <div class="grid3">
+          <label class="field">组名称<input id="geName" type="text" placeholder="如 HK 自动" /></label>
+          <label class="field">类型
+            <select id="geType">
+              <option value="select">select（手动选择）</option>
+              <option value="url-test">url-test（自动测速）</option>
+              <option value="fallback">fallback（故障切换）</option>
+              <option value="load-balance">load-balance（负载均衡）</option>
+            </select>
+          </label>
+          <label class="field">均衡算法
+            <select id="geStrategy">
+              <option value="consistent-hashing">consistent-hashing</option>
+              <option value="round-robin">round-robin</option>
+            </select>
+          </label>
+        </div>
+        <div class="grid3">
+          <label class="field">筛选节点正则 (filter)<input id="geFilter" type="text" placeholder="香港|HK" /></label>
+          <label class="field">排除节点正则 (exclude-filter)<input id="geExclude" type="text" placeholder="到期|流量" /></label>
+          <label class="field">切换灵敏度(ms) / 间隔(秒)<div class="row"><input id="geTol" type="number" value="50" /><input id="geInt" type="number" value="300" /></div></label>
+        </div>
+        <label class="field">显式成员（逗号分隔）<input id="geMembers" type="text" placeholder="AUTO, FALLBACK, DIRECT" /></label>
+        <div class="row fwrap">
+          <label class="check"><input id="geIncAll" type="checkbox" checked />自动纳入全部匹配节点</label>
+          <label class="check"><input id="geLazy" type="checkbox" checked />惰性检测 (lazy)</label>
+          <button class="oc-btn oc-btn-apply sm" id="btnSaveGroup">保存配置</button>
+        </div>
+      </div>
+
+      <div id="certPanel" class="sub-card stack" hidden>
+        <div class="row between"><strong id="cpTitle">节点 TLS 证书设置</strong><button class="oc-btn sm" id="btnCloseCert">关闭</button></div>
+        <div class="grid2">
+          <label class="field">SHA-256 叶证书指纹<input id="cpFp" type="text" placeholder="64 位十六进制" /></label>
+          <label class="field">或上传单张 PEM 叶证书（≤ 32 KiB）<input id="cpPemFile" type="file" accept=".pem,.crt,.cer" /></label>
+        </div>
+        <div class="row fwrap">
+          <button class="oc-btn oc-btn-soft sm" id="btnTrialPin">临时试连</button>
+          <button class="oc-btn oc-btn-apply sm" id="btnSavePin">保存绑定</button>
+          <button class="oc-btn sm" id="btnClearPin">清除绑定</button>
+        </div>
+        <div id="cpSkipBox" class="row fwrap" hidden>
+          <label class="check"><input id="cpSkipConsent" type="checkbox" />允许此 AnyTLS 节点跳过证书校验</label>
+          <button class="oc-btn sm" id="btnEnableSkip" disabled>开启跳过</button>
+          <button class="oc-btn sm" id="btnRestoreSkip" hidden>恢复严格校验</button>
+        </div>
+        <small id="cpMsg"></small>
+      </div>
+
+      <div id="groupsWall" class="stack"></div>
+    </div>
+
+    <div id="sub-p-conns" class="stack" hidden>
+      <div class="row between fwrap">
+        <input id="connFilter" type="search" placeholder="筛选客户端 IP / 域名 / 节点 / 规则" style="max-width:300px" />
+        <button class="oc-btn oc-btn-danger sm" id="btnCloseAllConns">断开全部连接</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>客户端</th><th>目标主机</th><th>出口节点</th><th>命中规则</th><th>入口</th><th>↑ / ↓</th><th>时长</th><th>操作</th></tr></thead>
+          <tbody id="connsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 3. 插件设置 (1:1 settings.lua) ==================== -->
+  <section id="tab-settings" class="panel stack" hidden>
+    <div class="oc-subnav" id="setSubTabs">
+      <button data-sub="s-mode" aria-pressed="true">模式设置</button>
+      <button data-sub="s-traffic">流量控制</button>
+      <button data-sub="s-dns">DNS 设置</button>
+      <button data-sub="s-ac">黑白名单</button>
+      <button data-sub="s-debug">内核测试</button>
+    </div>
+
+    <div id="sub-s-mode" class="stack">
+      <div class="grid2">
+        <div class="sub-card stack-sm">
+          <div class="card-title">模式设置</div>
+          <label class="field">默认主策略组<select id="setDefGroup"></select></label>
+          <label class="field">外部控制 API 地址<input id="setApiAddr" type="text" readonly /></label>
+          <small>兼容 Clash / Mihomo External Controller 接口，可直接接入 Yacd / MetaCubeXD / Zashboard。</small>
+          <div class="row"><button class="oc-btn oc-btn-apply sm" id="btnSaveModeSet">保存配置</button></div>
+        </div>
+
+        <div class="sub-card stack-sm">
+          <div class="card-title">混合代理 (SOCKS5 / HTTP 混合端口)</div>
+          <div class="grid2">
+            <label class="field">Mixed 端口<input id="mixPort" type="number" min="1025" max="65535" value="7890" /></label>
+            <label class="field">路由方式
+              <select id="mixRoute">
+                <option value="rules">遵循分流规则（推荐）</option>
+                <option value="fixed">固定默认出口</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid2">
+            <label class="field">访问范围
+              <select id="mixScope">
+                <option value="lan">允许局域网所有设备</option>
+                <option value="single">仅允许指定设备 IPv4</option>
+              </select>
+            </label>
+            <label class="field" id="mixClientBox">指定设备 IPv4<input id="mixClient" type="text" placeholder="192.168.5.100" /></label>
+          </div>
+          <div class="row fwrap">
+            <label class="check"><input id="mixEnabled" type="checkbox" />启用混合代理</label>
+            <label class="check"><input id="mixAuth" type="checkbox" />启用认证</label>
+            <button class="oc-btn oc-btn-apply sm" id="btnSaveMixed">保存配置</button>
+            <button class="oc-btn sm" id="btnRotatePass" hidden>重置密码</button>
+          </div>
+          <div id="mixPassBox" class="mono" hidden>新密码（仅显示一次）：<strong id="mixPassVal"></strong></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sub-s-traffic" class="stack" hidden>
+      <div class="row between fwrap">
+        <small>对应 OpenClash 流量控制：支持仅代理常用端口（防止 BT/P2P 走代理）以及目标 IP / 端口绕过。</small>
+        <div class="row">
+          <button class="oc-btn oc-btn-soft sm" id="btnFillCommonPorts">填入常用端口</button>
+          <button class="oc-btn oc-btn-apply sm" id="btnSaveTraffic">保存配置</button>
+        </div>
+      </div>
+      <div class="grid2">
+        <label class="field">仅代理常用端口（逗号分隔，留空表示代理全部端口）
+          <input id="tcCommonPorts" type="text" placeholder="留空表示不限制，如 80,443,8080,8443" />
+        </label>
+        <label class="field">绕过目标端口列表（WAN Bypassed Port，逗号分隔）
+          <input id="tcWanPorts" type="text" placeholder="如 22,51820" />
+        </label>
+      </div>
+      <label class="field">绕过目标 IP / CIDR 列表（WAN Bypassed Host，每行一个）
+        <textarea id="tcWanIps" rows="4" placeholder="如 1.2.3.4&#10;100.64.0.0/10"></textarea>
+      </label>
+    </div>
+
+    <div id="sub-s-dns" class="stack" hidden>
+      <div class="row between fwrap">
+        <small>默认复用 ZTEPlus 无环路本机加密上游，支持自定义 DoH/UDP 上游、Fake-IP 过滤模式、Nameserver-Policy 与自定义 Hosts。</small>
+        <div class="row">
+          <button class="oc-btn oc-btn-soft sm" id="btnFlushDns">清理 DNS 缓存</button>
+          <button class="oc-btn oc-btn-apply sm" id="btnSaveDns">保存配置</button>
+        </div>
+      </div>
+      <div class="row fwrap">
+        <label class="check"><input id="dnsFakeIp" type="checkbox" />启用 Fake-IP (198.18.0.0/16)</label>
+        <label class="check"><input id="dnsFilterV6" type="checkbox" />禁止代理域名解析 IPv6 (AAAA)</label>
+        <label class="check"><input id="dnsFilterHttps" type="checkbox" />过滤 HTTPS/SVCB 记录</label>
+        <label class="row" style="gap:6px;font-size:12.5px">Fake-IP 过滤模式
+          <select id="dnsFakeMode" style="width:130px">
+            <option value="blacklist">黑名单模式</option>
+            <option value="whitelist">白名单模式</option>
+          </select>
+        </label>
+      </div>
+      <div class="grid2">
+        <label class="field">自定义上游 DNS（udp:// / tcp:// / https:// DoH，留空用宿主上游）<textarea id="dnsUpstreams" rows="3" placeholder="https://223.5.5.5/dns-query"></textarea></label>
+        <label class="field">Nameserver-Policy（每行：域名规则 DNS地址）<textarea id="dnsPolicy" rows="3" placeholder="+.cn 223.5.5.5:53"></textarea></label>
+      </div>
+      <div class="grid2">
+        <label class="field">Fake-IP-Filter（黑名单不返回 Fake-IP / 白名单仅列表返回 Fake-IP）<textarea id="dnsFakeFilter" rows="5"></textarea></label>
+        <label class="field">自定义 Hosts（每行：域名 IP）<textarea id="dnsHosts" rows="5" placeholder="nas.lan 192.168.5.10"></textarea></label>
+      </div>
+    </div>
+
+    <div id="sub-s-ac" class="stack" hidden>
+      <div class="row between fwrap">
+        <div class="row fwrap">
+          <label class="row" style="gap:6px;font-size:12.5px;font-weight:650">局域网访问控制模式
+            <select id="tcLanAcMode" style="width:220px">
+              <option value="off">停用（全部设备按分流规则）</option>
+              <option value="blacklist">黑名单模式（列表中直连设备绕过）</option>
+              <option value="whitelist">白名单模式（仅列表中设备走代理）</option>
+            </select>
+          </label>
+        </div>
+        <button class="oc-btn oc-btn-apply sm" id="btnSaveDevices">保存配置</button>
+      </div>
+      <div class="grid4">
+        <input id="devKey" type="text" placeholder="MAC 地址或局域网 IPv4" />
+        <input id="devLabel" type="text" placeholder="设备备注" />
+        <select id="devTarget"></select>
+        <button class="oc-btn oc-btn-soft sm" id="btnAddDevice">+ 添加</button>
+      </div>
+      <div id="deviceRulesList" class="stack-sm"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>局域网在线设备</th><th>IPv4</th><th>MAC</th><th>快捷指派</th></tr></thead>
+          <tbody id="hostDevicesTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="sub-s-debug" class="stack" hidden>
+      <div class="grid2">
+        <div class="sub-card stack-sm">
+          <div class="card-title">DNS 解析诊断</div>
+          <div class="row">
+            <input id="diagDnsDomain" type="text" placeholder="输入域名（如 www.google.com / baidu.com）" />
+            <button class="oc-btn oc-btn-blue sm" id="btnDiagDns">测试解析</button>
+          </div>
+          <div id="diagDnsResult" hidden></div>
+        </div>
+
+        <div class="sub-card stack-sm">
+          <div class="card-title">规则链路模拟测试</div>
+          <div class="row fwrap">
+            <input id="chkTarget" type="text" placeholder="域名或 IP" style="flex:1;min-width:130px" />
+            <input id="chkClient" type="text" placeholder="可选：设备 IP/MAC" style="width:140px" />
+            <button class="oc-btn oc-btn-blue sm" id="btnCheckRule">模拟匹配</button>
+          </div>
+          <div id="chkResult" hidden></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 4. 覆写设置 (1:1 config-overwrite.lua) ==================== -->
+  <section id="tab-overwrite" class="panel stack" hidden>
+    <div class="oc-subnav" id="owSubTabs">
+      <button data-sub="o-general" aria-pressed="true">常规设置</button>
+      <button data-sub="o-meta">Meta 设置</button>
+      <button data-sub="o-rules">规则设置</button>
+    </div>
+
+    <div id="sub-o-general" class="stack">
+      <div class="row between fwrap">
+        <small>对应 OpenClash 覆写常规设置：全局覆写测速参数与 GitHub 加速地址。</small>
+        <button class="oc-btn oc-btn-apply sm" id="btnSaveOwGeneral">保存配置</button>
+      </div>
+      <div class="grid2">
+        <label class="field">URL-Test 策略组切换灵敏度 (ms，0 表示不覆写)
+          <input id="owTolerance" type="number" min="0" max="5000" value="0" />
+        </label>
+        <label class="field">测速（连通性）间隔修改 (秒，0 表示不覆写)
+          <input id="owInterval" type="number" min="0" max="86400" value="0" />
+        </label>
+      </div>
+      <div class="grid2">
+        <label class="field">测速（连通性）地址修改
+          <input id="setTestUrl" type="text" list="testUrlPresets" placeholder="https://www.gstatic.com/generate_204" />
+          <datalist id="testUrlPresets">
+            <option value="https://www.gstatic.com/generate_204"></option>
+            <option value="http://cp.cloudflare.com/generate_204"></option>
+            <option value="https://cp.cloudflare.com/generate_204"></option>
+            <option value="http://captive.apple.com/generate_204"></option>
+          </datalist>
+        </label>
+        <label class="field">GitHub 地址加速代理（加速远程规则集与 GitHub 订阅，留空停用）
+          <input id="owGhProxy" type="text" list="ghProxyPresets" placeholder="留空停用，如 https://ghfast.top/" />
+          <datalist id="ghProxyPresets">
+            <option value="https://ghfast.top/"></option>
+            <option value="https://fastly.jsdelivr.net/"></option>
+            <option value="https://testingcf.jsdelivr.net/"></option>
+          </datalist>
+        </label>
+      </div>
+    </div>
+
+    <div id="sub-o-meta" class="stack" hidden>
+      <div class="row between fwrap">
+        <small>域名嗅探可防止透明代理下纯 IP 访问导致分流规则失效；同时可配置全局 UA 与自签名节点兼容。</small>
+        <button class="oc-btn oc-btn-apply sm" id="btnSaveMeta">保存配置</button>
+      </div>
+      <div class="row fwrap">
+        <label class="check"><input id="sniffEnabled" type="checkbox" />启用域名嗅探</label>
+        <label class="check"><input id="sniffTls" type="checkbox" />嗅探 TLS SNI</label>
+        <label class="check"><input id="sniffHttp" type="checkbox" />嗅探 HTTP Host</label>
+        <label class="check"><input id="sniffOverride" type="checkbox" />用嗅探域名覆盖目标地址</label>
+        <label class="check"><input id="setAllowInsecure" type="checkbox" />全局允许 skip-cert-verify 自签名节点</label>
+      </div>
+      <div class="grid2">
+        <label class="field">全局 User-Agent（订阅未单独指定时生效）
+          <input id="owGlobalUa" type="text" list="uaPresets" placeholder="留空默认 clash-verge/v2.4.5" />
+          <datalist id="uaPresets">
+            <option value="clash-verge/v2.4.5"></option>
+            <option value="clash.meta/1.19.20"></option>
+            <option value="Clash"></option>
+            <option value="sing-box/1.10.0"></option>
+          </datalist>
+        </label>
+        <label class="field">跳过嗅探域名（每行一个）<textarea id="sniffSkip" rows="3" placeholder="Mijia Cloud"></textarea></label>
+      </div>
+    </div>
+
+    <div id="sub-o-rules" class="stack" hidden>
+      <div class="row between fwrap">
+        <div class="row fwrap">
+          <select id="rulePreset" style="width:260px">
+            <option value="community">海外精简代理列表，其余直连</option>
+            <option value="bypass_cn">绕过中国大陆（CN 直连，境外代理）</option>
+            <option value="global">全域名代理（保留内网直连）</option>
+            <option value="custom">纯自定义 Clash 规则</option>
+          </select>
+          <label class="check"><input id="ruleBuiltin" type="checkbox" />内置 MetaCubeX MRS</label>
+          <label class="check"><input id="ruleDirectGames" type="checkbox" />游戏平台直连</label>
+        </div>
+        <button class="oc-btn oc-btn-apply sm" id="btnSaveRules">保存配置</button>
+      </div>
+      <small id="geositeMeta"></small>
+
+      <div id="appGroupsGrid" class="grid3"></div>
+
+      <div class="grid2">
+        <label class="field">额外代理域名（每行一个，= 精确匹配）<textarea id="ruleExtraProxy" rows="4"></textarea></label>
+        <label class="field">强制直连域名（每行一个，最高优先）<textarea id="ruleExtraDirect" rows="4"></textarea></label>
+      </div>
+
+      <label class="field">自定义前置 Clash 规则（TYPE,VALUE,TARGET[,no-resolve]）
+        <textarea id="ruleCustomText" rows="6" placeholder="DOMAIN-SUFFIX,openai.com,Proxies&#10;GEOSITE,youtube,Proxies&#10;GEOIP,CN,DIRECT,no-resolve"></textarea>
+      </label>
+
+      <div class="sub-card stack-sm">
+        <div class="row between fwrap">
+          <span class="card-title">远程规则集 (Rule-Providers)</span>
+          <div class="row fwrap">
+            <input id="rpName" type="text" placeholder="名称" style="width:100px" />
+            <select id="rpBehavior" style="width:100px"><option value="domain">domain</option><option value="ipcidr">ipcidr</option><option value="classical">classical</option></select>
+            <input id="rpUrl" type="text" placeholder="https://..." style="width:220px" />
+            <button class="oc-btn oc-btn-soft sm" id="btnAddProvider">+ 添加</button>
+          </div>
+        </div>
+        <div id="providersList" class="stack-sm"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 5. 配置订阅 (1:1 config-subscribe) ==================== -->
+  <section id="tab-subscribe" class="panel stack" hidden>
+    <div class="sub-card stack">
+      <div class="card-title">编辑配置文件订阅信息（支持 Clash YAML · sing-box JSON · Base64 · 分享链接）</div>
+      <div class="grid2">
+        <label class="field">配置文件名（用于区分不同订阅）<input id="subTitle" type="text" placeholder="config" maxlength="40" /></label>
+        <label class="field">User-Agent（用于下载订阅）
+          <div class="row">
+            <select id="subUA">
+              <option value="clash-verge/v2.4.5">clash-verge/v2.4.5（默认）</option>
+              <option value="clash.meta/1.19.20">clash.meta/1.19.20</option>
+              <option value="Clash">Clash</option>
+              <option value="sing-box">sing-box</option>
+              <option value="__custom">自定义 User-Agent...</option>
+            </select>
+            <input id="subUACustom" type="text" placeholder="输入自定义 UA" hidden />
+          </div>
+        </label>
+      </div>
+      <label class="field">订阅地址（HTTPS）<input id="subUrl" type="text" placeholder="https://..." autocomplete="off" spellcheck="false" /></label>
+      <div class="grid2">
+        <label class="field">筛选节点（仅保留匹配正则，留空保留全部）<input id="subIncFilter" type="text" placeholder="如：HK|香港|台湾" /></label>
+        <label class="field">排除节点（正则排除不需要的节点）<input id="subExcFilter" type="text" placeholder="如：官网|测试" /></label>
+      </div>
+      <div class="row fwrap">
+        <small style="font-weight:700">排除无效节点：</small>
+        <label class="check"><input type="checkbox" class="de-ex-kw" value="到期" checked />到期</label>
+        <label class="check"><input type="checkbox" class="de-ex-kw" value="流量" checked />流量</label>
+        <label class="check"><input type="checkbox" class="de-ex-kw" value="套餐" checked />套餐</label>
+        <label class="check"><input type="checkbox" class="de-ex-kw" value="官网" checked />官网</label>
+        <label class="check"><input type="checkbox" class="de-ex-kw" value="重置" checked />重置</label>
+      </div>
+      <div class="grid2">
+        <label class="field">或上传本地配置文件<input id="subFile" type="file" accept=".yaml,.yml,.json,.txt" /></label>
+        <div class="row fwrap" style="align-self:end;padding-bottom:6px">
+          <label class="check"><input id="subFollow" type="checkbox" checked />跟随 HTTPS 重定向</label>
+          <label class="check"><input id="subViaProxy" type="checkbox" />经当前代理下载</label>
+        </div>
+      </div>
+      <details>
+        <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text-secondary)">高级选项：自定义请求头（Custom Headers）与粘贴文本导入</summary>
+        <div class="grid2" style="margin-top:8px">
+          <label class="field">自定义请求头（每行一条，格式 Header-Name: value）<textarea id="subHeaders" rows="3" placeholder="x-hwid: my-device-id"></textarea></label>
+          <label class="field">或直接粘贴配置内容 / 节点分享链接<textarea id="subContent" rows="3"></textarea></label>
+        </div>
+      </details>
+      <div class="row"><button class="oc-btn oc-btn-blue sm" id="btnPreviewSub">拉取并解析预览</button></div>
+      <div id="subPreviewBox" class="panel stack-sm" hidden></div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>配置文件名</th><th>节点数</th><th>流量与到期</th><th>自动更新</th><th>跳过自签名校验</th><th>操作</th></tr></thead>
+        <tbody id="subsTbody"></tbody>
+      </table>
+    </div>
+
+    <details class="sub-card">
+      <summary style="cursor:pointer;font-weight:700;font-size:12.5px">AnyTLS 批量叶证书指纹绑定</summary>
+      <div class="stack-sm" style="margin-top:8px">
+        <div class="row fwrap">
+          <select id="bulkPinSrc" style="max-width:220px"></select>
+          <button class="oc-btn oc-btn-apply sm" id="btnBulkPin">保存批量绑定</button>
+        </div>
+        <textarea id="bulkPinLines" rows="3" placeholder="每行：64位SHA256指纹 完整节点名"></textarea>
+      </div>
+    </details>
+  </section>
+
+  <!-- ==================== 6. 配置管理 (1:1 config) ==================== -->
+  <section id="tab-config" class="panel stack" hidden>
+    <div class="row between fwrap">
+      <div class="row fwrap">
+        <button class="oc-btn oc-btn-soft sm" id="btnCfgLoad">读取当前配置</button>
+        <button class="oc-btn sm" id="btnCfgExportYaml">导出 Clash YAML</button>
+        <button class="oc-btn sm" id="btnCfgDownload">备份下载 JSON</button>
+        <label class="oc-btn sm" style="margin:0">恢复上传备份<input id="cfgUploadFile" type="file" accept=".json" hidden /></label>
+      </div>
+      <div class="row">
+        <button class="oc-btn oc-btn-danger sm" id="btnCfgReset">恢复出厂默认</button>
+        <button class="oc-btn oc-btn-apply sm" id="btnCfgSave">保存配置</button>
+      </div>
+    </div>
+    <small>在线查看与编辑持久化配置（config.json），亦可导出为标准 Clash YAML 文件供其他客户端导入。</small>
+    <textarea id="cfgRawEditor" rows="16" spellcheck="false" placeholder="点击「读取当前配置」载入 JSON..."></textarea>
+  </section>
+
+  <!-- ==================== 7. 运行日志 (1:1 log) ==================== -->
+  <section id="tab-logs" class="panel stack" hidden>
+    <div class="row between fwrap">
+      <div class="oc-radio" id="logLevelSeg" style="max-width:360px">
+        <button data-lvl="" aria-pressed="true">全部</button>
+        <button data-lvl="切换" aria-pressed="false">切换</button>
+        <button data-lvl="警告" aria-pressed="false">警告</button>
+        <button data-lvl="错误" aria-pressed="false">错误</button>
+        <button data-lvl="信息" aria-pressed="false">信息</button>
+      </div>
+      <div class="row fwrap">
+        <button class="oc-btn sm" id="btnDetailLog">详细记录 10 分钟</button>
+        <button class="oc-btn sm" id="btnDownloadLog">下载日志</button>
+        <button class="oc-btn sm" id="btnClearLog">清空日志</button>
+        <button class="oc-btn oc-btn-blue sm" id="btnExportReport">脱敏诊断报告</button>
+      </div>
+    </div>
+    <div id="reportBox" class="sub-card stack-sm" hidden>
+      <div class="row between"><strong>脱敏诊断报告（零凭据/零订阅地址）</strong><button class="oc-btn sm" id="btnHideReport">收起</button></div>
+      <textarea id="reportText" rows="8" readonly></textarea>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>时间</th><th>级别</th><th>模块</th><th>日志内容</th></tr></thead>
+        <tbody id="eventsTbody"></tbody>
+      </table>
+    </div>
+  </section>
+  <footer class="row between fwrap" style="margin-top:14px;padding:8px 4px;border-top:1px solid var(--border-light)">
+    <small>ZTEClash · Pure Rust 零 GC 引擎 · MIT License by <a href="https://github.com/longwudf" target="_blank" rel="noopener noreferrer" style="color:var(--primary-color);text-decoration:none;font-weight:650">longwudf</a></small>
+    <div class="row fwrap">
+      <a href="https://github.com/longwudf/zteplus-plugin-zteclash" target="_blank" rel="noopener noreferrer" style="color:var(--primary-color);font-size:12px;text-decoration:none;font-weight:650">ZTEClash 仓库 / 文档</a>
+      <small>·</small>
+      <a href="https://github.com/longwudf/rustclash" target="_blank" rel="noopener noreferrer" style="color:var(--text-secondary);font-size:12px;text-decoration:none">OpenWrt 版 (RustClash)</a>
+    </div>
+  </footer>
+</div>
+</body>
+</html>

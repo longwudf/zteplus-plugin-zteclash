@@ -1,0 +1,9 @@
+/target
+/dist
+*.key
+*.seed
+*.rpkg
+*.exe
+/data
+.DS_Store
+Thumbs.db

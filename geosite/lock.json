@@ -1,0 +1,98 @@
+{
+  "repo": "MetaCubeX/meta-rules-dat",
+  "commit": "8b7549438a0fcd7d7c925b1d7fc0351402774eb6",
+  "date": "2026-12-24T10:59:54Z",
+  "sets": {
+    "cn": {
+      "path": "geo/geosite/cn.mrs",
+      "sha256": "85e0713db039749e60644a20be14c02aef650b97178bde7a0625be16c324822e",
+      "count": 108733,
+      "size": 521092,
+      "decoded": 874079
+    },
+    "private": {
+      "path": "geo/geosite/private.mrs",
+      "sha256": "df452ab1bfb572f366f00001fa4525f16f137dc670aed2c60af0100dc397d3ec",
+      "count": 132,
+      "size": 781,
+      "decoded": 1253
+    },
+    "proxy": {
+      "path": "geo-lite/geosite/proxy.mrs",
+      "sha256": "cfa4516ee1f8c91591df7106ad5dc31f2d33b2d76c39d8a25a98bf1fc5800f29",
+      "count": 5017,
+      "size": 39831,
+      "decoded": 60785
+    },
+    "ai": {
+      "path": "geo/geosite/category-ai-!cn.mrs",
+      "sha256": "65dc315b4e4ff919d317efee81a81b37e37d78955be4d275e25502e32e3a1a98",
+      "count": 250,
+      "size": 2644,
+      "decoded": 3890
+    },
+    "google": {
+      "path": "geo/geosite/google.mrs",
+      "sha256": "bbe551351d6cc3e134d461dc50293f636a32c843b3324d2da30745e1eda661a3",
+      "count": 968,
+      "size": 8095,
+      "decoded": 13154
+    },
+    "media": {
+      "path": "geo/geosite/category-entertainment.mrs",
+      "sha256": "d65c2f5bfdd5b168124b472e7c1b85792ca3ed486748e3654177957ccf98052c",
+      "count": 2182,
+      "size": 20465,
+      "decoded": 31323
+    },
+    "games": {
+      "path": "geo/geosite/category-games-!cn.mrs",
+      "sha256": "6766581e2a4c34375c845548238dd969ea44d58eaa6bac647c12e30ce328ac98",
+      "count": 904,
+      "size": 9059,
+      "decoded": 13947
+    },
+    "dev": {
+      "path": "geo/geosite/category-dev.mrs",
+      "sha256": "c12283e750a038de3d3eaf39c01d770b2f695fa7969199c511c1b00849e1ed48",
+      "count": 733,
+      "size": 7228,
+      "decoded": 10993
+    },
+    "social": {
+      "path": "geo/geosite/category-social-media-!cn.mrs",
+      "sha256": "d2e38087b4d9a0aed20dfe3238fdd97967bb020b55b40c6d86d33b5aae212d5d",
+      "count": 625,
+      "size": 5696,
+      "decoded": 8792
+    },
+    "chat": {
+      "path": "geo/geosite/category-communication.mrs",
+      "sha256": "602abd3a600a13200c8b10957d57fcef2ac7121c87894bfa996383b017d4a390",
+      "count": 160,
+      "size": 1645,
+      "decoded": 2467
+    },
+    "youtube": {
+      "path": "geo/geosite/youtube.mrs",
+      "sha256": "f26438652435269e553a000aea4470288f75b2364169d652c4cdaa8019c436d6",
+      "count": 179,
+      "size": 1385,
+      "decoded": 3096
+    },
+    "copilot": {
+      "path": "geo/geosite/github-copilot.mrs",
+      "sha256": "57b820bd49f84358160b42a04e9872daaacb44121f71af4109991ebc60ea09ff",
+      "count": 7,
+      "size": 250,
+      "decoded": 341
+    },
+    "gemini": {
+      "path": "geo/geosite/google-gemini.mrs",
+      "sha256": "84bfbdfea842671cecc7688fa199213112db6b2fa2e2fbb36b1e0daaf338c757",
+      "count": 58,
+      "size": 710,
+      "decoded": 995
+    }
+  }
+}

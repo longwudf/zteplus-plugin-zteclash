@@ -1,0 +1,562 @@
+use crate::config::DnsConfig;
+use crate::netutil::{dial_tcp_resolved, skip_dns_name};
+use crate::rules::{match_wildcard, RuleEngine};
+use crate::transport::wrap_tls;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+pub const FAKE_POOL_TARGET: usize = 4096;
+pub const FAKE_POOL_LIMIT: usize = 5120;
+const FAKE_TTL_SECS: u32 = 15;
+const MAPPING_GRACE: Duration = Duration::from_secs(60);
+
+struct FakeEntry {
+    domain: String,
+    #[allow(dead_code)]
+    ip: Ipv4Addr,
+    last_used: Instant,
+    pins: usize,
+}
+
+pub struct FakeIpPool {
+    by_domain: HashMap<String, Ipv4Addr>,
+    by_ip: HashMap<Ipv4Addr, FakeEntry>,
+    order: VecDeque<Ipv4Addr>,
+    next_cursor: u16,
+    pub pool_full_count: u64,
+}
+
+impl FakeIpPool {
+    pub fn new() -> Self {
+        Self {
+            by_domain: HashMap::new(),
+            by_ip: HashMap::new(),
+            order: VecDeque::new(),
+            next_cursor: rand::random::<u16>(),
+            pool_full_count: 0,
+        }
+    }
+
+    pub fn assign(&mut self, domain: &str) -> Option<Ipv4Addr> {
+        let now = Instant::now();
+        if let Some(&ip) = self.by_domain.get(domain) {
+            if let Some(entry) = self.by_ip.get_mut(&ip) {
+                entry.last_used = now;
+            }
+            return Some(ip);
+        }
+
+        // Reclaim up to 8 idle entries when above target
+        for _ in 0..8 {
+            if self.by_ip.len() < FAKE_POOL_TARGET {
+                break;
+            }
+            let Some(cand) = self.order.pop_front() else {
+                break;
+            };
+            let evict = self
+                .by_ip
+                .get(&cand)
+                .map(|e| e.pins == 0 && now.duration_since(e.last_used) >= MAPPING_GRACE)
+                .unwrap_or(true);
+            if evict {
+                if let Some(old) = self.by_ip.remove(&cand) {
+                    self.by_domain.remove(&old.domain);
+                }
+            } else {
+                self.order.push_back(cand);
+                if self.by_ip.len() >= FAKE_POOL_LIMIT {
+                    self.pool_full_count += 1;
+                    return None;
+                }
+                break;
+            }
+        }
+        if self.by_ip.len() >= FAKE_POOL_LIMIT {
+            self.pool_full_count += 1;
+            return None;
+        }
+
+        for _ in 0..65536 {
+            self.next_cursor = self.next_cursor.wrapping_add(1);
+            let hi = (self.next_cursor >> 8) as u8;
+            let lo = (self.next_cursor & 0xff) as u8;
+            if lo == 0 || lo == 255 {
+                continue;
+            }
+            let ip = Ipv4Addr::new(198, 18, hi, lo);
+            if !self.by_ip.contains_key(&ip) {
+                self.by_domain.insert(domain.to_string(), ip);
+                self.by_ip.insert(
+                    ip,
+                    FakeEntry {
+                        domain: domain.to_string(),
+                        ip,
+                        last_used: now,
+                        pins: 0,
+                    },
+                );
+                self.order.push_back(ip);
+                return Some(ip);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_and_pin(&mut self, ip: Ipv4Addr) -> Option<String> {
+        let entry = self.by_ip.get_mut(&ip)?;
+        entry.pins += 1;
+        entry.last_used = Instant::now();
+        Some(entry.domain.clone())
+    }
+
+    pub fn unpin(&mut self, ip: Ipv4Addr) {
+        if let Some(entry) = self.by_ip.get_mut(&ip) {
+            entry.pins = entry.pins.saturating_sub(1);
+            entry.last_used = Instant::now();
+        }
+    }
+
+    pub fn flush(&mut self) -> usize {
+        let before = self.by_ip.len();
+        self.by_ip.retain(|_, e| e.pins > 0);
+        self.by_domain.retain(|_, ip| self.by_ip.contains_key(ip));
+        self.order.retain(|ip| self.by_ip.contains_key(ip));
+        before.saturating_sub(self.by_ip.len())
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_ip.len()
+    }
+}
+
+struct CachedDns {
+    raw_answer: Vec<u8>,
+    expires: Instant,
+}
+
+pub struct DnsServerState {
+    pub upstream_dns: SocketAddr,
+    pub dns_cfg: RwLock<DnsConfig>,
+    pub rules: RwLock<Arc<RuleEngine>>,
+    pub fake_pool: Mutex<FakeIpPool>,
+    cache: Mutex<HashMap<(String, u16), CachedDns>>,
+    pub hits_proxy: AtomicU64,
+    pub hits_direct: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub retries_tcp: AtomicU64,
+    pub failures: AtomicU64,
+}
+
+impl DnsServerState {
+    pub fn new(upstream_dns: SocketAddr, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) -> Self {
+        Self {
+            upstream_dns,
+            dns_cfg: RwLock::new(dns_cfg),
+            rules: RwLock::new(rules),
+            fake_pool: Mutex::new(FakeIpPool::new()),
+            cache: Mutex::new(HashMap::new()),
+            hits_proxy: AtomicU64::new(0),
+            hits_direct: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            retries_tcp: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+        }
+    }
+
+    pub fn update(&self, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) {
+        *self.dns_cfg.write().unwrap() = dns_cfg;
+        *self.rules.write().unwrap() = rules;
+    }
+
+    pub fn flush_cache(&self) -> (usize, usize) {
+        let c = {
+            let mut g = self.cache.lock().unwrap();
+            let n = g.len();
+            g.clear();
+            n
+        };
+        let f = self.fake_pool.lock().unwrap().flush();
+        (c, f)
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().unwrap().len()
+    }
+
+    pub async fn handle_query(&self, req: &[u8]) -> Option<Vec<u8>> {
+        if req.len() < 12 {
+            return None;
+        }
+        let txid = [req[0], req[1]];
+        let qdcount = u16::from_be_bytes([req[4], req[5]]);
+        if qdcount < 1 {
+            return Some(build_empty_resp(req, 1)); // FORMERR
+        }
+        let (qname, next_pos) = parse_qname(req, 12)?;
+        if next_pos + 4 > req.len() {
+            return None;
+        }
+        let qtype = u16::from_be_bytes([req[next_pos], req[next_pos + 1]]);
+        let qclass = u16::from_be_bytes([req[next_pos + 2], req[next_pos + 3]]);
+        let q_end = next_pos + 4;
+        let domain = qname.trim_end_matches('.').to_ascii_lowercase();
+
+        let dns_cfg = self.dns_cfg.read().unwrap().clone();
+        let rules = self.rules.read().unwrap().clone();
+
+        // 1. Custom Hosts table (OpenClash Custom Hosts!)
+        if qclass == 1 {
+            if let Some(ip_str) = dns_cfg.hosts.get(&domain) {
+                if let Ok(ip) = ip_str.trim().parse::<IpAddr>() {
+                    match (qtype, ip) {
+                        (1, IpAddr::V4(v4)) => {
+                            return Some(build_a_resp(&req[..q_end], v4, 60));
+                        }
+                        (28, IpAddr::V6(v6)) => {
+                            return Some(build_aaaa_resp(&req[..q_end], v6, 60));
+                        }
+                        (1 | 28, _) => {
+                            return Some(build_empty_resp(&req[..q_end], 0));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 2. Fake-IP routing decision (supports both Blacklist Mode & Whitelist Mode)
+        let filter_matched = dns_cfg
+            .fake_ip_filter
+            .iter()
+            .any(|pat| match_wildcard(pat, &domain));
+        let allow_fake = if dns_cfg.fake_ip_filter_mode.eq_ignore_ascii_case("whitelist") {
+            filter_matched
+        } else {
+            !filter_matched
+        };
+        let wants_proxy = dns_cfg.fake_ip && allow_fake && rules.should_fake_ip(&domain);
+
+        if wants_proxy && qclass == 1 {
+            // Suppress HTTPS(65)/SVCB(64) and AAAA(28) so clients immediately use Fake-IP IPv4 TCP
+            if (qtype == 65 || qtype == 64) && dns_cfg.filter_https_svcb {
+                self.hits_proxy.fetch_add(1, Ordering::Relaxed);
+                return Some(build_empty_resp(&req[..q_end], 0));
+            }
+            if qtype == 28 && dns_cfg.filter_ipv6 {
+                self.hits_proxy.fetch_add(1, Ordering::Relaxed);
+                return Some(build_empty_resp(&req[..q_end], 0));
+            }
+            if qtype == 1 {
+                self.hits_proxy.fetch_add(1, Ordering::Relaxed);
+                let assigned = self.fake_pool.lock().unwrap().assign(&domain);
+                return match assigned {
+                    Some(ip) => Some(build_a_resp(&req[..q_end], ip, FAKE_TTL_SECS)),
+                    None => Some(build_empty_resp(&req[..q_end], 2)), // SERVFAIL when pool hard-full
+                };
+            }
+        }
+
+        self.hits_direct.fetch_add(1, Ordering::Relaxed);
+
+        // 3. Check in-memory LRU DNS cache (capped at 512 entries to save RAM)
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(hit) = cache.get(&(domain.clone(), qtype)) {
+                if Instant::now() < hit.expires {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    let mut resp = hit.raw_answer.clone();
+                    if resp.len() >= 2 {
+                        resp[0] = txid[0];
+                        resp[1] = txid[1];
+                    }
+                    return Some(resp);
+                } else {
+                    cache.remove(&(domain.clone(), qtype));
+                }
+            }
+        }
+
+        // 4. Select upstream (nameserver-policy -> custom_upstreams -> ZTEPlus RPKG_UPSTREAM_DNS)
+        let policy_upstream = dns_cfg
+            .nameserver_policy
+            .iter()
+            .find(|(pat, _)| match_wildcard(pat, &domain))
+            .map(|(_, u)| u.clone());
+
+        let resp = if let Some(u) = policy_upstream {
+            self.forward_spec(&u, req).await
+        } else if let Some(u) = dns_cfg.custom_upstreams.first() {
+            match self.forward_spec(u, req).await {
+                Ok(r) => Ok(r),
+                Err(_) => self.forward_udp_tcp(self.upstream_dns, req).await,
+            }
+        } else {
+            self.forward_udp_tcp(self.upstream_dns, req).await
+        };
+
+        match resp {
+            Ok(ans) => {
+                let mut cache = self.cache.lock().unwrap();
+                if cache.len() >= 512 {
+                    let now = Instant::now();
+                    cache.retain(|_, v| v.expires > now);
+                    if cache.len() >= 512 {
+                        if let Some(k) = cache.keys().next().cloned() {
+                            cache.remove(&k);
+                        }
+                    }
+                }
+                cache.insert(
+                    (domain, qtype),
+                    CachedDns {
+                        raw_answer: ans.clone(),
+                        expires: Instant::now() + Duration::from_secs(60),
+                    },
+                );
+                Some(ans)
+            }
+            Err(_) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                Some(build_empty_resp(&req[..q_end], 2))
+            }
+        }
+    }
+
+    async fn forward_spec(&self, spec: &str, req: &[u8]) -> io::Result<Vec<u8>> {
+        let s = spec.trim();
+        if s.starts_with("https://") {
+            return self.forward_doh(s, req).await;
+        }
+        let addr_str = s
+            .strip_prefix("udp://")
+            .or_else(|| s.strip_prefix("tcp://"))
+            .unwrap_or(s);
+        let sa: SocketAddr = if addr_str.contains(':') {
+            addr_str
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad dns addr"))?
+        } else {
+            SocketAddr::new(
+                addr_str
+                    .parse()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad dns ip"))?,
+                53,
+            )
+        };
+        self.forward_udp_tcp(sa, req).await
+    }
+
+    async fn forward_doh(&self, url_str: &str, req: &[u8]) -> io::Result<Vec<u8>> {
+        let u = url::Url::parse(url_str)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad doh url"))?;
+        let host = u
+            .host_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no doh host"))?;
+        let port = u.port().unwrap_or(443);
+        let path = u.path();
+        let (tcp, _) = dial_tcp_resolved(host, port, self.upstream_dns, "ipv4_first", true).await?;
+        let mut tls = wrap_tls(
+            Box::new(tcp),
+            host,
+            &["http/1.1".to_string()],
+            None,
+            false,
+        )
+        .await?;
+        let http_req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            req.len()
+        );
+        tls.write_all(http_req.as_bytes()).await?;
+        tls.write_all(req).await?;
+        tls.flush().await?;
+
+        let mut buf = Vec::with_capacity(1024);
+        tokio::time::timeout(Duration::from_secs(4), tls.read_to_end(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "doh timeout"))??;
+        let pos = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad doh resp"))?;
+        let hdr = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+        if !hdr.starts_with("HTTP/1.1 200") && !hdr.starts_with("HTTP/1.0 200") {
+            return Err(io::Error::new(io::ErrorKind::Other, "doh non-200"));
+        }
+        Ok(buf[pos + 4..].to_vec())
+    }
+
+    async fn forward_udp_tcp(&self, server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
+        let bind = if server.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let sock = UdpSocket::bind(bind).await?;
+        sock.send_to(req, server).await?;
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns udp timeout"))??;
+        buf.truncate(n);
+        // Check TC (truncated) bit; retry over TCP if set
+        if buf.len() >= 12 && (buf[2] & 0x02) != 0 {
+            self.retries_tcp.fetch_add(1, Ordering::Relaxed);
+            if let Ok(tcp_ans) = forward_tcp_dns(server, req).await {
+                return Ok(tcp_ans);
+            }
+        }
+        Ok(buf)
+    }
+}
+
+async fn forward_tcp_dns(server: SocketAddr, req: &[u8]) -> io::Result<Vec<u8>> {
+    let mut s = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(server))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp connect timeout"))??;
+    s.write_all(&(req.len() as u16).to_be_bytes()).await?;
+    s.write_all(req).await?;
+    let mut len_b = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut len_b))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp read timeout"))??;
+    let len = u16::from_be_bytes(len_b) as usize;
+    if len < 12 || len > 16384 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dns tcp len"));
+    }
+    let mut ans = vec![0u8; len];
+    s.read_exact(&mut ans).await?;
+    Ok(ans)
+}
+
+pub async fn run_dns_servers(listen_addr: SocketAddr, state: Arc<DnsServerState>) -> io::Result<()> {
+    let udp = Arc::new(UdpSocket::bind(listen_addr).await?);
+    let tcp = TcpListener::bind(listen_addr).await?;
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+
+    let udp_state = state.clone();
+    let udp_sem = sem.clone();
+    let udp_sock = udp.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match udp_sock.recv_from(&mut buf).await {
+                Ok((n, peer)) => {
+                    let pkt = buf[..n].to_vec();
+                    let st = udp_state.clone();
+                    let sock = udp_sock.clone();
+                    let Ok(permit) = udp_sem.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    tokio::spawn(async move {
+                        let _p = permit;
+                        if let Some(resp) = st.handle_query(&pkt).await {
+                            let _ = sock.send_to(&resp, peer).await;
+                        }
+                    });
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    });
+
+    loop {
+        let (mut stream, _) = tcp.accept().await?;
+        let st = state.clone();
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            continue;
+        };
+        tokio::spawn(async move {
+            let _p = permit;
+            let mut len_b = [0u8; 2];
+            if tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut len_b))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let len = u16::from_be_bytes(len_b) as usize;
+                if (12..=8192).contains(&len) {
+                    let mut pkt = vec![0u8; len];
+                    if stream.read_exact(&mut pkt).await.is_ok() {
+                        if let Some(resp) = st.handle_query(&pkt).await {
+                            let _ = stream.write_all(&(resp.len() as u16).to_be_bytes()).await;
+                            let _ = stream.write_all(&resp).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn parse_qname(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    let mut name = String::with_capacity(64);
+    let mut hops = 0;
+    loop {
+        if pos >= buf.len() || hops > 64 {
+            return None;
+        }
+        let len = buf[pos] as usize;
+        if len == 0 {
+            return Some((name, pos + 1));
+        }
+        if (len & 0xc0) != 0 {
+            let next = skip_dns_name(buf, pos).ok()?;
+            return Some((name, next));
+        }
+        pos += 1;
+        if pos + len > buf.len() {
+            return None;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(std::str::from_utf8(&buf[pos..pos + len]).ok()?);
+        pos += len;
+        hops += 1;
+    }
+}
+
+fn build_empty_resp(req_q: &[u8], rcode: u8) -> Vec<u8> {
+    let mut out = req_q.to_vec();
+    if out.len() < 12 {
+        return out;
+    }
+    let rd = out[2] & 0x01;
+    out[2] = 0x80 | rd; // QR=1, RD preserved
+    out[3] = 0x80 | (rcode & 0x0f); // RA=1, rcode
+    out[6..12].fill(0); // AN/NS/AR = 0
+    out
+}
+
+fn build_a_resp(req_q: &[u8], ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let mut out = build_empty_resp(req_q, 0);
+    out[6] = 0;
+    out[7] = 1; // ANCOUNT = 1
+    out.extend_from_slice(&[0xc0, 0x0c]); // pointer to offset 12
+    out.extend_from_slice(&1u16.to_be_bytes()); // A
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip.octets());
+    out
+}
+
+fn build_aaaa_resp(req_q: &[u8], ip: Ipv6Addr, ttl: u32) -> Vec<u8> {
+    let mut out = build_empty_resp(req_q, 0);
+    out[6] = 0;
+    out[7] = 1;
+    out.extend_from_slice(&[0xc0, 0x0c]);
+    out.extend_from_slice(&28u16.to_be_bytes()); // AAAA
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out.extend_from_slice(&ip.octets());
+    out
+}
