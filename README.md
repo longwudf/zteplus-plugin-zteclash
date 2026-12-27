@@ -24,12 +24,12 @@
 | **DNS 与连接管理** | 支持 Fake-IP / Redir-Host 模式、自定义 DoH/UDP 上游、TLS/HTTP 域名嗅探与流量控制，切换模式或出口时仅重连受影响的连接 |
 | **平台原生集成** | 遵循 ZTEPlus RPKG v1.2 规范，支持动态端口分配、健康巡检、热重载与宿主设备联动，停用或异常时自动恢复直连 |
 
-![ZTEClash 运行状态，展示当前出口、订阅用量和流量曲线](docs/media/overview.png)
+![ZTEClash 运行状态，低延迟优选组已选中香港 01，首页显示订阅用量和实时流量曲线](docs/media/overview.png)
 
 <details>
-<summary><strong>▶ 展开观看 19 秒演示</strong> · 切换代理节点，为客厅电视设置直连</summary>
+<summary><strong>▶ 展开观看 25 秒演示</strong> · 启用自动选优，让客厅电视保持直连</summary>
 
-![切换代理节点，为客厅电视设置直连](docs/media/preview.gif)
+![将指定订阅的自动选优组设为默认，保存客厅电视直连规则，再回到首页确认出口](docs/media/preview.gif)
 
 [下载带中文字幕的 MP4](https://github.com/longwudf/zteplus-plugin-zteclash/raw/refs/heads/main/docs/media/demo.mp4)
 
@@ -44,7 +44,9 @@
 
 | 策略组与节点 | 设备分流 |
 | :---: | :---: |
-| [![ZTEClash 策略组与节点](docs/media/groups.png)](docs/media/groups.png) | [![电视与家庭存储的直连规则](docs/media/devices.png)](docs/media/devices.png) |
+| [![查看候选节点的延迟和自动选优结果](docs/media/groups.png)](docs/media/groups.png) | [![客厅电视和家庭存储的直连规则](docs/media/devices.png)](docs/media/devices.png) |
+| **自动选优设置** | **生效规则** |
+| [![选择订阅来源、测速间隔和切换阈值](docs/media/auto.png)](docs/media/auto.png) | [![查看域名、应用和默认规则对应的策略组](docs/media/rules.png)](docs/media/rules.png) |
 
 <sub>截图和视频使用示例数据，节点延迟与流量仅用于展示界面。</sub>
 
