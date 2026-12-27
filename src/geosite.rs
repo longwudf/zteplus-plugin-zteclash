@@ -303,18 +303,37 @@ impl GeoCatalog {
 
     pub fn has(&self, set_name: &str, domain: &str) -> bool {
         let key = set_name.to_ascii_lowercase();
-        if key == "telegram" {
-            return is_telegram_domain(domain);
+        match key.as_str() {
+            "telegram" => is_telegram_domain(domain),
+            "geolocation-cn" => self.get("cn").map(|s| s.has(domain)).unwrap_or(false),
+            "lan" => self.get("private").map(|s| s.has(domain)).unwrap_or(false),
+            "geolocation-!cn" | "gfw" => {
+                self.get("proxy").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            "category-ai-!cn" | "openai" | "anthropic" | "claude" => {
+                self.get("ai").map(|s| s.has(domain)).unwrap_or(false)
+                    || self.get("gemini").map(|s| s.has(domain)).unwrap_or(false)
+                    || self.get("copilot").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            "google-gemini" => self.get("gemini").map(|s| s.has(domain)).unwrap_or(false),
+            "github-copilot" => self.get("copilot").map(|s| s.has(domain)).unwrap_or(false),
+            "category-games-!cn" | "steam" => {
+                self.get("games").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            "category-entertainment" | "netflix" | "disney" | "spotify" => {
+                self.get("media").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            "category-dev" | "github" => {
+                self.get("dev").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            "category-social-media-!cn" | "twitter" | "reddit" | "discord" => {
+                self.get("social").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            "category-communication" => {
+                self.get("chat").map(|s| s.has(domain)).unwrap_or(false)
+            }
+            _ => self.get(&key).map(|s| s.has(domain)).unwrap_or(false),
         }
-        if key == "geolocation-!cn" || key == "gfw" {
-            return self.get("proxy").map(|s| s.has(domain)).unwrap_or(false);
-        }
-        if key == "category-ai-!cn" || key == "openai" || key == "anthropic" {
-            return self.get("ai").map(|s| s.has(domain)).unwrap_or(false)
-                || self.get("gemini").map(|s| s.has(domain)).unwrap_or(false)
-                || self.get("copilot").map(|s| s.has(domain)).unwrap_or(false);
-        }
-        self.get(&key).map(|s| s.has(domain)).unwrap_or(false)
     }
 
     pub fn loaded_sets(&self) -> Vec<String> {
@@ -373,157 +392,99 @@ pub fn is_telegram_ip(ip: IpAddr) -> bool {
     false
 }
 
-/// Major Chinese ISP / Cloud IPv4 blocks for lightweight zero-overhead GEOIP,CN matching.
-const CN_CORE_CIDRS: &[([u8; 4], u8)] = &[
-    ([1, 0, 1, 0], 24),
-    ([1, 0, 2, 0], 23),
-    ([1, 0, 8, 0], 21),
-    ([1, 0, 32, 0], 19),
-    ([1, 1, 0, 0], 24),
-    ([1, 2, 0, 0], 16),
-    ([1, 4, 0, 0], 16),
-    ([1, 8, 0, 0], 16),
-    ([1, 12, 0, 0], 14),
-    ([1, 24, 0, 0], 13),
-    ([1, 48, 0, 0], 13),
-    ([1, 56, 0, 0], 13),
-    ([1, 68, 0, 0], 14),
-    ([1, 80, 0, 0], 13),
-    ([1, 88, 0, 0], 14),
-    ([1, 92, 0, 0], 14),
-    ([1, 180, 0, 0], 14),
-    ([1, 188, 0, 0], 14),
-    ([1, 192, 0, 0], 13),
-    ([14, 0, 0, 0], 10),
-    ([27, 0, 0, 0], 11),
-    ([27, 36, 0, 0], 14),
-    ([27, 40, 0, 0], 13),
-    ([27, 148, 0, 0], 14),
-    ([27, 152, 0, 0], 13),
-    ([27, 184, 0, 0], 13),
-    ([36, 0, 0, 0], 10),
-    ([39, 64, 0, 0], 11),
-    ([39, 96, 0, 0], 12),
-    ([39, 128, 0, 0], 10),
-    ([42, 0, 0, 0], 10),
-    ([42, 80, 0, 0], 12),
-    ([42, 120, 0, 0], 14),
-    ([42, 192, 0, 0], 14),
-    ([47, 92, 0, 0], 14),
-    ([47, 96, 0, 0], 11),
-    ([49, 64, 0, 0], 11),
-    ([58, 16, 0, 0], 12),
-    ([58, 32, 0, 0], 11),
-    ([58, 208, 0, 0], 12),
-    ([58, 240, 0, 0], 12),
-    ([59, 32, 0, 0], 11),
-    ([59, 64, 0, 0], 11),
-    ([60, 0, 0, 0], 11),
-    ([60, 160, 0, 0], 11),
-    ([60, 192, 0, 0], 10),
-    ([61, 128, 0, 0], 10),
-    ([61, 232, 0, 0], 13),
-    ([101, 0, 0, 0], 10),
-    ([101, 64, 0, 0], 11),
-    ([101, 128, 0, 0], 10),
-    ([101, 192, 0, 0], 10),
-    ([106, 0, 0, 0], 10),
-    ([106, 64, 0, 0], 10),
-    ([110, 0, 0, 0], 9),
-    ([111, 0, 0, 0], 10),
-    ([111, 128, 0, 0], 10),
-    ([111, 192, 0, 0], 10),
-    ([112, 0, 0, 0], 10),
-    ([112, 64, 0, 0], 10),
-    ([112, 192, 0, 0], 10),
-    ([113, 0, 0, 0], 9),
-    ([113, 192, 0, 0], 10),
-    ([114, 0, 0, 0], 9),
-    ([114, 192, 0, 0], 10),
-    ([115, 0, 0, 0], 9),
-    ([115, 192, 0, 0], 10),
-    ([116, 0, 0, 0], 10),
-    ([116, 128, 0, 0], 10),
-    ([116, 192, 0, 0], 10),
-    ([117, 0, 0, 0], 9),
-    ([117, 128, 0, 0], 10),
-    ([118, 0, 0, 0], 9),
-    ([118, 128, 0, 0], 10),
-    ([119, 0, 0, 0], 10),
-    ([119, 128, 0, 0], 10),
-    ([120, 0, 0, 0], 10),
-    ([120, 192, 0, 0], 10),
-    ([121, 0, 0, 0], 10),
-    ([121, 192, 0, 0], 10),
-    ([122, 0, 0, 0], 10),
-    ([122, 64, 0, 0], 10),
-    ([122, 192, 0, 0], 10),
-    ([123, 0, 0, 0], 9),
-    ([123, 128, 0, 0], 10),
-    ([124, 0, 0, 0], 10),
-    ([124, 128, 0, 0], 10),
-    ([124, 192, 0, 0], 10),
-    ([125, 0, 0, 0], 10),
-    ([125, 64, 0, 0], 10),
-    ([139, 128, 0, 0], 10),
-    ([139, 192, 0, 0], 10),
-    ([140, 143, 0, 0], 16),
-    ([140, 205, 0, 0], 16),
-    ([140, 206, 0, 0], 15),
-    ([140, 240, 0, 0], 12),
-    ([153, 0, 0, 0], 10),
-    ([171, 0, 0, 0], 9),
-    ([175, 0, 0, 0], 10),
-    ([180, 64, 0, 0], 10),
-    ([180, 128, 0, 0], 10),
-    ([182, 0, 0, 0], 9),
-    ([183, 0, 0, 0], 9),
-    ([183, 128, 0, 0], 10),
-    ([183, 192, 0, 0], 10),
-    ([202, 96, 0, 0], 12),
-    ([202, 112, 0, 0], 12),
-    ([210, 0, 0, 0], 11),
-    ([210, 32, 0, 0], 12),
-    ([211, 64, 0, 0], 10),
-    ([211, 136, 0, 0], 13),
-    ([211, 144, 0, 0], 12),
-    ([218, 0, 0, 0], 10),
-    ([218, 64, 0, 0], 10),
-    ([218, 192, 0, 0], 11),
-    ([219, 128, 0, 0], 11),
-    ([219, 216, 0, 0], 13),
-    ([220, 160, 0, 0], 11),
-    ([220, 192, 0, 0], 11),
-    ([221, 0, 0, 0], 11),
-    ([221, 128, 0, 0], 11),
-    ([221, 192, 0, 0], 10),
-    ([222, 0, 0, 0], 10),
-    ([222, 64, 0, 0], 10),
-    ([222, 128, 0, 0], 10),
-    ([222, 192, 0, 0], 10),
-    ([223, 0, 0, 0], 10),
-    ([223, 64, 0, 0], 10),
-    ([223, 128, 0, 0], 10),
-    ([223, 192, 0, 0], 10),
-];
+/// Sorted inclusive IPv4/IPv6 range set decoded lazily from MetaCubeX MRS v1 IP-CIDR format.
+pub struct IpCidrSet {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl IpCidrSet {
+    pub fn from_mrs_zstd(compressed: &[u8]) -> Result<Self, String> {
+        let mut decoder = ruzstd::StreamingDecoder::new(compressed)
+            .map_err(|e| format!("zstd init error: {e}"))?;
+        let mut raw = Vec::new();
+        decoder
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("zstd decode error: {e}"))?;
+        Self::from_mrs_raw(&raw)
+    }
+
+    pub fn from_mrs_raw(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < 22 || &raw[0..5] != b"MRS\x01\x01" {
+            return Err("invalid MRS IP-CIDR header".into());
+        }
+        let extra = u64::from_be_bytes(raw[13..21].try_into().unwrap()) as usize;
+        if 21 + extra >= raw.len() {
+            return Err("invalid MRS IP-CIDR extra length".into());
+        }
+        let payload = &raw[21 + extra..];
+        if payload.len() < 9 || payload[0] != 1 {
+            return Err("unsupported MRS IP-CIDR version".into());
+        }
+        let range_count = u64::from_be_bytes(payload[1..9].try_into().unwrap()) as usize;
+        if range_count == 0 || range_count > 500_000 || 9 + range_count * 32 > payload.len() {
+            return Err("invalid MRS IP-CIDR range count".into());
+        }
+
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut pos = 9usize;
+        for _ in 0..range_count {
+            let from: [u8; 16] = payload[pos..pos + 16].try_into().unwrap();
+            let to: [u8; 16] = payload[pos + 16..pos + 32].try_into().unwrap();
+            pos += 32;
+            const V4_MAP: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+            if from[..12] == V4_MAP && to[..12] == V4_MAP {
+                let s = u32::from_be_bytes([from[12], from[13], from[14], from[15]]);
+                let e = u32::from_be_bytes([to[12], to[13], to[14], to[15]]);
+                v4.push((s, e));
+            } else {
+                v6.push((u128::from_be_bytes(from), u128::from_be_bytes(to)));
+            }
+        }
+        v4.sort_unstable_by_key(|&(s, _)| s);
+        v6.sort_unstable_by_key(|&(s, _)| s);
+        Ok(Self { v4, v6 })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let x = u32::from(v4);
+                let idx = self.v4.partition_point(|&(s, _)| s <= x);
+                idx > 0 && x <= self.v4[idx - 1].1
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    let x = u32::from(mapped);
+                    let idx = self.v4.partition_point(|&(s, _)| s <= x);
+                    return idx > 0 && x <= self.v4[idx - 1].1;
+                }
+                let x = u128::from(v6);
+                let idx = self.v6.partition_point(|&(s, _)| s <= x);
+                idx > 0 && x <= self.v6[idx - 1].1
+            }
+        }
+    }
+}
+
+fn geoip_cn_set() -> &'static IpCidrSet {
+    static CN_IP: OnceLock<IpCidrSet> = OnceLock::new();
+    CN_IP.get_or_init(|| {
+        IpCidrSet::from_mrs_zstd(include_bytes!("../geosite/geoip-cn.mrs"))
+            .unwrap_or(IpCidrSet {
+                v4: Vec::new(),
+                v6: Vec::new(),
+            })
+    })
+}
 
 pub fn match_geoip(code: &str, ip: IpAddr) -> bool {
     let c = code.to_ascii_uppercase();
     match c.as_str() {
         "PRIVATE" | "LAN" => !crate::netutil::is_public_ip(ip),
         "TELEGRAM" => is_telegram_ip(ip),
-        "CN" => {
-            if let IpAddr::V4(v4) = ip {
-                let val = u32::from(v4);
-                for &(net, prefix) in CN_CORE_CIDRS {
-                    let mask = !0u32 << (32 - prefix);
-                    if (val & mask) == (u32::from(Ipv4Addr::from(net)) & mask) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
+        "CN" => geoip_cn_set().contains(ip),
         _ => false,
     }
 }
@@ -537,11 +498,40 @@ mod tests {
         let cat = catalog();
         assert!(cat.has("cn", "www.baidu.com"));
         assert!(cat.has("cn", "qq.com"));
+        assert!(cat.has("geolocation-cn", "www.baidu.com"));
         assert!(!cat.has("cn", "www.google.com"));
         assert!(cat.has("google", "www.google.com"));
         assert!(cat.has("proxy", "github.com"));
         assert!(cat.has("private", "router.local"));
+        assert!(cat.has("lan", "router.local"));
         assert!(cat.has("ai", "api.openai.com"));
+        assert!(cat.has("category-ai-!cn", "gemini.google.com"));
+        assert!(cat.has("google-gemini", "gemini.google.com"));
+        assert!(cat.has("github-copilot", "api.githubcopilot.com"));
         assert!(cat.has("youtube", "www.youtube.com"));
+    }
+
+    #[test]
+    fn geoip_cn_mrs_distinguishes_china_from_apnic_neighbors() {
+        // Domestic China IPv4 & IPv6
+        for cn_ip in ["223.5.5.5", "114.114.114.114", "180.76.76.76", "2400:3200::1"] {
+            assert!(
+                match_geoip("CN", cn_ip.parse().unwrap()),
+                "expected CN match for {cn_ip}"
+            );
+        }
+        // Global & neighboring APNIC IPs (previously false-positived by coarse /9 blocks)
+        for foreign_ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "111.87.1.1",
+            "14.1.1.1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !match_geoip("CN", foreign_ip.parse().unwrap()),
+                "unexpected CN false positive for {foreign_ip}"
+            );
+        }
     }
 }

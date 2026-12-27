@@ -219,7 +219,6 @@ pub struct RuleEngine {
     pub preset: RulePreset,
     pub builtin_proxy_list: bool,
     pub direct_games: bool,
-    #[allow(dead_code)]
     pub proxy_telegram_ip: bool,
     pub app_groups: HashMap<String, String>,
     pub extra_proxy_exact: HashSet<String>,
@@ -239,10 +238,13 @@ pub struct RuleEngine {
 const RESERVED_TLDS: &[&str] = &[
     "localhost",
     "local",
+    "localdomain",
     "lan",
     "arpa",
     "home",
     "internal",
+    "intranet",
+    "corp",
     "invalid",
     "test",
     "onion",
@@ -257,6 +259,12 @@ const APP_GROUP_ORDER: &[(&str, &[&str])] = &[
     ("google", &["google"]),
 ];
 
+/// High-frequency non-CN sets automatically covered by the default Community preset
+/// (evaluated AFTER `cn` / `COMPAT_DIRECT`, so domestic sites always remain DIRECT).
+const COMMUNITY_PROXY_SETS: &[&str] = &[
+    "proxy", "ai", "gemini", "copilot", "google", "youtube", "social",
+];
+
 const LEGACY_PROXY_SUPPLEMENT: &[&str] = &[
     "cursor.com",
     "cursor.sh",
@@ -264,14 +272,30 @@ const LEGACY_PROXY_SUPPLEMENT: &[&str] = &[
     "notion.site",
     "gitlab.com",
     "pages.dev",
+    "workers.dev",
     "vercel.app",
     "vercel.com",
+    "netlify.app",
     "github.com",
     "githubusercontent.com",
+    "ghcr.io",
+    "docker.io",
+    "gcr.io",
+    "k8s.io",
+    "quay.io",
     "openai.com",
     "chatgpt.com",
     "anthropic.com",
     "claude.ai",
+    "claude.com",
+    "grok.com",
+    "x.ai",
+    "perplexity.ai",
+    "poe.com",
+    "huggingface.co",
+    "supabase.com",
+    "linear.app",
+    "figma.com",
     "wikipedia.org",
     "proton.me",
     "duckduckgo.com",
@@ -287,8 +311,15 @@ const COMPAT_DIRECT: &[&str] = &[
     "maoyan.net",
     "huawei.net",
     "zte.com",
+    "zte.com.cn",
     "zteplus.org",
     "360img.com",
+    "miwifi.com",
+    "hiwifi.com",
+    "tplogin.cn",
+    "melogin.cn",
+    "falogin.cn",
+    "router.asus.com",
 ];
 
 impl RuleEngine {
@@ -478,7 +509,7 @@ impl RuleEngine {
         }
 
         // 7. Direct-IP routing for captured non-CN/Telegram IPv4 ranges
-        if domain.is_empty() {
+        if domain.is_empty() && self.proxy_telegram_ip {
             if let Some(ip) = dst_ip {
                 if is_telegram_ip(ip) {
                     if let Some(target) = self.app_groups.get("social").filter(|s| !s.is_empty()) {
@@ -495,7 +526,7 @@ impl RuleEngine {
             }
         }
 
-        // 8. Built-in OpenClash / Community Presets
+        // 8. Built-in Presets
         if self.preset == RulePreset::Custom {
             return decision("DIRECT", "自定义规则未命中");
         }
@@ -534,7 +565,7 @@ impl RuleEngine {
                 RulePreset::BypassCn => return decision(&self.default_group, "非国内域名代理"),
                 RulePreset::Community => {
                     if self.builtin_proxy_list
-                        && (cat.has("proxy", &domain)
+                        && (COMMUNITY_PROXY_SETS.iter().any(|s| cat.has(s, &domain))
                             || is_telegram_domain(&domain)
                             || LEGACY_PROXY_SUPPLEMENT
                                 .iter()
@@ -550,6 +581,9 @@ impl RuleEngine {
 
         // Fallback for direct IP connections (e.g. Mixed Port direct IP)
         if let Some(ip) = dst_ip {
+            if self.preset == RulePreset::Global {
+                return decision(&self.default_group, "全 IP 代理");
+            }
             if self.preset == RulePreset::BypassCn && !match_geoip("CN", ip) {
                 return decision(&self.default_group, "GEOIP,!CN");
             }
@@ -697,7 +731,7 @@ pub fn parse_rule_provider(behavior: &str, text: &str) -> RuleProviderData {
     out
 }
 
-/// Wildcard matcher used by OpenClash `fake-ip-filter` (`*.lan`, `+.ntp.org`, `time.*.com`).
+/// Wildcard matcher used by `fake-ip-filter` (`*.lan`, `+.ntp.org`, `time.*.com`, `+.stun.*.*`).
 pub fn match_wildcard(pattern: &str, domain: &str) -> bool {
     let p = pattern.trim().to_ascii_lowercase();
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -705,20 +739,38 @@ pub fn match_wildcard(pattern: &str, domain: &str) -> bool {
         return false;
     }
     if let Some(suffix) = p.strip_prefix("+.") {
-        return d == suffix || d.ends_with(&format!(".{suffix}"));
+        if !suffix.contains('*') {
+            return d == suffix || d.ends_with(&format!(".{suffix}"));
+        }
+        // e.g. `+.stun.*.*` matches both `stun.a.b` and `sub.stun.a.b`
+        let mut cur = d.as_str();
+        loop {
+            if match_glob_simple(suffix, cur) {
+                return true;
+            }
+            match cur.split_once('.') {
+                Some((_, rest)) => cur = rest,
+                None => return false,
+            }
+        }
     }
     if let Some(suffix) = p.strip_prefix("*.") {
-        if let Some(prefix) = d.strip_suffix(&format!(".{suffix}")) {
-            return !prefix.contains('.');
+        if !suffix.contains('*') {
+            if let Some(prefix) = d.strip_suffix(&format!(".{suffix}")) {
+                return !prefix.contains('.');
+            }
+            return false;
         }
-        return false;
     }
     if !p.contains('*') {
         return d == p;
     }
-    // General glob match with '*'
+    match_glob_simple(&p, &d)
+}
+
+fn match_glob_simple(p: &str, d: &str) -> bool {
     let p_parts: Vec<&str> = p.split('*').collect();
-    let mut rem = d.as_str();
+    let mut rem = d;
     for (idx, part) in p_parts.iter().enumerate() {
         if part.is_empty() {
             continue;
@@ -800,5 +852,80 @@ mod overview_tests {
         cfg.mode = RunMode::Global;
         assert_eq!(cfg.active_target(), "DIRECT");
         assert!(!RuleEngine::compile(&cfg, HashMap::new()).should_fake_ip("www.google.com"));
+    }
+
+    #[test]
+    fn optimized_default_community_rules_cover_modern_ai_social_and_respect_telegram_flag() {
+        let mut cfg = AppConfig::default();
+        cfg.enabled = true;
+        let rules = RuleEngine::compile(&cfg, HashMap::new());
+
+        // Modern AI / Dev / Social / Google / YouTube / Telegram should proxy by default
+        for host in [
+            "gemini.google.com",
+            "aistudio.google.com",
+            "claude.ai",
+            "claude.com",
+            "grok.com",
+            "x.ai",
+            "perplexity.ai",
+            "api.githubcopilot.com",
+            "www.youtube.com",
+            "discord.com",
+            "x.com",
+            "t.me",
+            "github.com",
+            "ghcr.io",
+            "huggingface.co",
+        ] {
+            let d = rules.evaluate(host, None, 443, None, None);
+            assert!(d.is_proxy, "expected default proxy for {host}, got {d:?}");
+        }
+
+        // Domestic & private/router domains must stay DIRECT
+        for host in [
+            "www.baidu.com",
+            "qq.com",
+            "www.bilibili.com",
+            "www.taobao.com",
+            "www.jd.com",
+            "miwifi.com",
+            "tplogin.cn",
+            "nas.localdomain",
+            "unlisted-demo.example.org",
+        ] {
+            let d = rules.evaluate(host, None, 443, None, None);
+            assert!(!d.is_proxy, "expected DIRECT for {host}, got {d:?}");
+        }
+
+        // Telegram direct IP respects proxy_telegram_ip toggle
+        let tg_ip: IpAddr = "149.154.167.51".parse().unwrap();
+        assert!(rules.evaluate("", Some(tg_ip), 443, None, None).is_proxy);
+        cfg.rules.proxy_telegram_ip = false;
+        let rules_no_tg = RuleEngine::compile(&cfg, HashMap::new());
+        assert!(!rules_no_tg.evaluate("", Some(tg_ip), 443, None, None).is_proxy);
+
+        // BypassCn & Global direct-IP routing (CN vs APNIC neighbors vs private LAN)
+        cfg.rules.preset = RulePreset::BypassCn;
+        let bypass_rules = RuleEngine::compile(&cfg, HashMap::new());
+        assert!(!bypass_rules.evaluate("", Some("223.5.5.5".parse().unwrap()), 443, None, None).is_proxy);
+        assert!(bypass_rules.evaluate("", Some("111.87.1.1".parse().unwrap()), 443, None, None).is_proxy);
+        assert!(bypass_rules.evaluate("", Some("14.1.1.1".parse().unwrap()), 443, None, None).is_proxy);
+        assert!(!bypass_rules.evaluate("", Some("192.168.5.1".parse().unwrap()), 443, None, None).is_proxy);
+
+        cfg.rules.preset = RulePreset::Global;
+        let global_rules = RuleEngine::compile(&cfg, HashMap::new());
+        assert!(global_rules.evaluate("", Some("223.5.5.5".parse().unwrap()), 443, None, None).is_proxy);
+        assert!(global_rules.evaluate("", Some("1.1.1.1".parse().unwrap()), 443, None, None).is_proxy);
+        assert!(!global_rules.evaluate("", Some("192.168.5.1".parse().unwrap()), 443, None, None).is_proxy);
+
+        // Multi-wildcard fake-ip-filter matching
+        assert!(match_wildcard("*.lan", "nas.lan"));
+        assert!(!match_wildcard("*.lan", "a.b.lan"));
+        assert!(match_wildcard("+.ntp.org", "0.pool.ntp.org"));
+        assert!(match_wildcard("+.stun.*.*", "stun.l.google.com"));
+        assert!(match_wildcard("+.stun.*.*", "sub.stun.l.google.com"));
+        assert!(match_wildcard("*.*.ntp.org", "0.cn.ntp.org"));
+        assert!(!match_wildcard("time.*.com", "time.com"));
     }
 }

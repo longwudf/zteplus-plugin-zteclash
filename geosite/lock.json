@@ -94,5 +94,15 @@
       "size": 710,
       "decoded": 995
     }
+  },
+  "geoip": {
+    "cn": {
+      "path": "geo/geoip/cn.mrs",
+      "sha256": "4eb1cd9f0d95c3fafd0dedf9f4b8b8307b4c4a965d332ad72217f4ad2778c247",
+      "count": 5404,
+      "ranges": 3670,
+      "size": 24702,
+      "decoded": 117470
+    }
   }
 }

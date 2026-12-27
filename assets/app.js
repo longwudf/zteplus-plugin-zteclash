@@ -773,9 +773,9 @@
       if (target) rows.push({ kind: "应用分流", value: cat, target });
     }
     const presetDesc = {
-      bypass_cn: "绕过大陆（GEOSITE,cn 直连，其余代理）",
-      community: "仅代理列表（内置代理列表走代理，其余直连）",
-      global: "关闭绕过（公网域名默认代理）",
+      bypass_cn: "绕过大陆（GEOSITE,cn 与 GEOIP,CN 直连，其余代理）",
+      community: "仅代理列表（内置代理/AI/Google/YouTube/社交列表走代理，其余直连）",
+      global: "关闭绕过（公网域名与 IP 默认代理）",
       custom: "纯自定义规则（未命中时直连）",
     }[r.preset] || r.preset;
     rows.push({ kind: "PRESET", value: presetDesc, target: r.preset === "custom" ? "DIRECT" : (state.default_group || "PROXY") });
@@ -918,6 +918,7 @@
     $("rulePreset").value = r.preset || "community";
     $("ruleBuiltin").checked = !!r.builtin_proxy_list;
     $("ruleDirectGames").checked = !!r.direct_games;
+    if ($("ruleTelegramIp")) $("ruleTelegramIp").checked = r.proxy_telegram_ip !== false;
     $("ruleExtraProxy").value = (r.extra_proxy || []).join("\n");
     $("ruleExtraDirect").value = (r.extra_direct || []).join("\n");
     $("ruleCustomText").value = (r.custom_rules || [])
@@ -926,7 +927,9 @@
 
     const info = state.geosite_info || {};
     const totalDomains = Object.values(info.sets || {}).reduce((a, b) => a + (b.count || 0), 0);
-    $("geositeMeta").textContent = `内置 MetaCubeX MRS 索引 (${(info.date || "").slice(0, 10)}) · ${totalDomains.toLocaleString()} 域名 · 已加载: ${(state.geosite_loaded || []).join(", ") || "按需懒加载"} · 自定义规则 ${(r.custom_rules || []).length} 条`;
+    const cnIpCount = info.geoip?.cn?.count || 0;
+    const cnIpText = cnIpCount ? ` · ${cnIpCount.toLocaleString()} 段 CN IP` : "";
+    $("geositeMeta").textContent = `内置 MetaCubeX MRS 索引 (${(info.date || "").slice(0, 10)}) · ${totalDomains.toLocaleString()} 域名${cnIpText} · 已加载: ${(state.geosite_loaded || []).join(", ") || "按需懒加载"} · 自定义规则 ${(r.custom_rules || []).length} 条`;
 
     const grid = $("appGroupsGrid");
     grid.innerHTML = "";
@@ -1767,7 +1770,8 @@
       try {
         await api("rules/save", {
           preset: $("rulePreset").value, builtin_proxy_list: $("ruleBuiltin").checked,
-          direct_games: $("ruleDirectGames").checked, proxy_telegram_ip: true,
+          direct_games: $("ruleDirectGames").checked,
+          proxy_telegram_ip: $("ruleTelegramIp") ? $("ruleTelegramIp").checked : (state.rules?.proxy_telegram_ip !== false),
           app_groups,
           extra_proxy: $("ruleExtraProxy").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
           extra_direct: $("ruleExtraDirect").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),

@@ -463,18 +463,51 @@ impl Default for DnsConfig {
 
 fn default_fake_ip_filter() -> Vec<String> {
     vec![
+        // Local & LAN discovery
         "*.lan".into(),
         "*.local".into(),
+        "*.localdomain".into(),
         "*.arpa".into(),
+        "*.home.arpa".into(),
+        "Mijia Cloud".into(),
+        // Local loopback login (QQ / WeChat Work)
         "localhost.ptlogin2.qq.com".into(),
+        "localhost.sec.qq.com".into(),
+        "localhost.work.weixin.qq.com".into(),
+        // OS captive portal & connectivity checks
+        "captive.apple.com".into(),
+        "connectivitycheck.gstatic.com".into(),
+        "connectivitycheck.platform.hicloud.com".into(),
+        "connect.rom.miui.com".into(),
         "+.msftconnecttest.com".into(),
         "+.msftncsi.com".into(),
+        // Apple Push & NTP time sync (UDP/123 breaks under Fake-IP)
+        "+.push.apple.com".into(),
+        "time.apple.com".into(),
+        "time.asia.apple.com".into(),
+        "time.euro.apple.com".into(),
+        "time.windows.com".into(),
+        "time.android.com".into(),
+        "time.cloudflare.com".into(),
         "time.*.com".into(),
+        "time.*.gov".into(),
+        "time.*.edu.cn".into(),
         "ntp.*.com".into(),
+        "ntp.*.edu.cn".into(),
+        "*.ntp.org.cn".into(),
         "+.ntp.org".into(),
         "+.pool.ntp.org".into(),
+        // STUN / NAT traversal & game consoles
         "stun.*.*".into(),
         "stun.*.*.*".into(),
+        "+.stun.*.*".into(),
+        "+.stun.*.*.*".into(),
+        "+.nintendo.net".into(),
+        "+.srv.nintendo.net".into(),
+        "+.stun.playstation.net".into(),
+        "xbox.*.microsoft.com".into(),
+        "+.xboxlive.com".into(),
+        "+.battlenet.com.cn".into(),
     ]
 }
 

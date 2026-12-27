@@ -1,6 +1,6 @@
-# 内置域名规则快照（GeoSite MRS）
+# 内置域名与 IP 规则快照（GeoSite / GeoIP MRS）
 
-本目录包含编译期嵌入 ZTEClash 二进制的精简 `.mrs` 域名规则快照及校验清单 [lock.json](lock.json)。
+本目录包含编译期嵌入 ZTEClash 二进制的精简 `.mrs` 域名与国内 IP 规则快照及校验清单 [lock.json](lock.json)。
 
 ## 上游来源与致谢
 
@@ -24,6 +24,7 @@
 | `dev.mrs` | `geo/geosite/category-dev.mrs` | 开发工具 |
 | `social.mrs` | `geo/geosite/category-social-media-!cn.mrs` | 社交媒体 |
 | `chat.mrs` | `geo/geosite/category-communication.mrs` | 即时通讯 |
+| `geoip-cn.mrs` | `geo/geoip/cn.mrs` | 国内 IPv4/IPv6 段直连（`GEOIP,CN`） |
 
 ## 加载说明
 
