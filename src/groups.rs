@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
@@ -39,7 +39,56 @@ pub struct ProxyManager {
     pub group_order: Vec<String>,
     pub latencies: Arc<RwLock<HashMap<String, i64>>>, // -1 = failed/timeout, >=0 = ms
     probe_slots: Arc<Semaphore>,
+    endpoints: HashMap<String, blake3::Hash>,
     aliases: HashMap<String, HashMap<String, String>>,
+}
+
+const EARLY_FAILURES: u8 = 3;
+const EARLY_COOLDOWN: Duration = Duration::from_secs(30);
+const DIAL_WINDOW: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Default)]
+struct MemberHealth {
+    latency: Option<i64>,
+    // One failure bit per actual dial, most recent in the low bit.
+    failures: u8,
+    samples: u8,
+    last_dial: Option<Instant>,
+}
+
+impl MemberHealth {
+    fn record(&mut self, ok: bool, now: Instant) {
+        if self
+            .last_dial
+            .is_none_or(|last| now.duration_since(last) >= DIAL_WINDOW)
+        {
+            self.samples = 0;
+            self.failures = 0;
+        }
+        self.samples = (self.samples + 1).min(8);
+        self.failures = (self.failures << 1) | u8::from(!ok);
+        self.last_dial = Some(now);
+    }
+
+    fn score(&self, now: Instant) -> i64 {
+        let penalty = if self.samples >= EARLY_FAILURES
+            && self
+                .last_dial
+                .is_some_and(|last| now.duration_since(last) < DIAL_WINDOW)
+        {
+            200 * i64::from(self.failures.count_ones()) / i64::from(self.samples)
+        } else {
+            0
+        };
+        self.latency.unwrap_or_default() + penalty
+    }
+}
+
+#[derive(Clone, Default)]
+struct GroupHealth {
+    members: HashMap<String, MemberHealth>,
+    consecutive: u8,
+    last_early: Option<Instant>,
 }
 
 pub struct GroupRuntime {
@@ -52,7 +101,26 @@ pub struct GroupRuntime {
     pub tolerance: u32,
     pub healthy: AtomicUsize,
     last_used: AtomicU64,
+    history: RwLock<GroupHealth>,
     checking: Mutex<()>,
+}
+
+// The digest is internal only. JSON values canonicalize header-map order.
+fn endpoint_id(
+    source: &str,
+    node: &crate::config::Node,
+    ctx: &DialContext,
+    relay: Option<&blake3::Hash>,
+) -> blake3::Hash {
+    let data = serde_json::json!([
+        source,
+        node,
+        ctx.family,
+        ctx.pinned_sha256,
+        ctx.skip_verify,
+        relay.map(|h| h.as_bytes())
+    ]);
+    blake3::hash(data.to_string().as_bytes())
 }
 
 impl ProxyManager {
@@ -119,6 +187,7 @@ impl ProxyManager {
         );
 
         // Pass 1: build all non-chained nodes
+        let mut endpoints = HashMap::new();
         let mut chained = Vec::new();
         let mut all_node_names = Vec::new();
         let mut owners = HashMap::new();
@@ -167,7 +236,9 @@ impl ProxyManager {
                 };
                 let mut named = node.clone();
                 named.name = key.clone();
+                let id = endpoint_id(&src.id, node, &ctx, None);
                 if let Ok(ob) = build_outbound(named, ctx) {
+                    endpoints.insert(key.clone(), id);
                     outbounds.insert(key, ob);
                 }
             }
@@ -181,7 +252,9 @@ impl ProxyManager {
                 .and_then(|names| names.get(relay_name))
                 .map(String::as_str)
                 .unwrap_or(relay_name);
-            let relay = outbounds.get(relay_key).cloned();
+            let Some(relay) = outbounds.get(relay_key).cloned() else {
+                continue;
+            };
             let ctx = DialContext {
                 upstream_dns,
                 family: node
@@ -190,11 +263,13 @@ impl ProxyManager {
                     .unwrap_or_else(|| src.options.family.clone()),
                 pinned_sha256: cfg.effective_pin(src, node),
                 skip_verify: cfg.skip_verify_active(src, node),
-                relay,
+                relay: Some(relay),
             };
             let mut named = node.clone();
             named.name = key.clone();
+            let id = endpoint_id(&src.id, node, &ctx, endpoints.get(relay_key));
             if let Ok(ob) = build_outbound(named, ctx) {
+                endpoints.insert(key.clone(), id);
                 outbounds.insert(key, ob);
             }
         }
@@ -238,15 +313,8 @@ impl ProxyManager {
                     }
                 }
             }
-            // Never send a scoped pool's traffic to another source or DIRECT
-            // if its subscription is removed or the filter becomes empty.
-            let empty_exit = if g.source_id.is_some()
-                || matches!(g.kind, GroupKind::UrlTest | GroupKind::Fallback)
-            {
-                "REJECT"
-            } else {
-                "DIRECT"
-            };
+            // A missing or empty pool cannot silently turn into direct access.
+            let empty_exit = "REJECT";
             let initial = g
                 .selected
                 .as_deref()
@@ -280,6 +348,7 @@ impl ProxyManager {
                     },
                     healthy: AtomicUsize::new(0),
                     last_used: AtomicU64::new(0),
+                    history: RwLock::new(GroupHealth::default()),
                     checking: Mutex::new(()),
                 },
             );
@@ -291,6 +360,7 @@ impl ProxyManager {
             group_order,
             latencies: Arc::new(RwLock::new(HashMap::new())),
             probe_slots: Arc::new(Semaphore::new(4)),
+            endpoints,
             aliases,
         }
     }
@@ -305,7 +375,8 @@ impl ProxyManager {
 
     /// Resolve a target (group or node name) down to a concrete Outbound + resolution chain.
     pub fn resolve(&self, target: &str, host_hint: &str) -> (Arc<dyn Outbound>, Vec<String>) {
-        self.resolve_route(target, host_hint, None)
+        // Introspection and probes must not consume a round-robin slot.
+        self.resolve_route(target, host_hint, Some(&[]))
     }
 
     // Revalidating an existing flow must never advance a round-robin group.
@@ -344,7 +415,8 @@ impl ProxyManager {
             }
             break;
         }
-        (self.outbounds["DIRECT"].clone(), vec!["DIRECT".into()])
+        chain.push("REJECT".into());
+        (self.outbounds["REJECT"].clone(), chain)
     }
 
     fn pick_load_balance(
@@ -392,9 +464,20 @@ impl ProxyManager {
         }
     }
 
+    pub fn same_endpoint(&self, previous: &Self, node: &str) -> bool {
+        self.outbounds.contains_key(node)
+            && previous.outbounds.contains_key(node)
+            && self.endpoints.get(node) == previous.endpoints.get(node)
+    }
+
     // Mode changes rebuild the manager. Keep runtime selections for unchanged
     // groups, including automatic failover and controller-only overrides.
     pub fn inherit_runtime(&self, previous: &Self) {
+        for (name, ms) in previous.get_latencies() {
+            if self.same_endpoint(previous, &name) {
+                self.record_latency(&name, ms);
+            }
+        }
         for (name, group) in &self.groups {
             let Some(old) = previous.groups.get(name) else {
                 continue;
@@ -414,10 +497,15 @@ impl ProxyManager {
                 .last_used
                 .store(old.last_used.load(Ordering::Relaxed), Ordering::Relaxed);
             if old.members == group.members
+                && group
+                    .members
+                    .iter()
+                    .all(|m| self.same_endpoint(previous, m))
                 && old.config.url == group.config.url
                 && old.config.source_id == group.config.source_id
                 && old.tolerance == group.tolerance
             {
+                *group.history.write().unwrap() = old.history.read().unwrap().clone();
                 *group.last_check.write().unwrap() = *old.last_check.read().unwrap();
                 group
                     .healthy
@@ -426,7 +514,7 @@ impl ProxyManager {
         }
     }
 
-    pub fn select_in_group(&self, group_name: &str, member: &str) -> Result<(), String> {
+    pub fn validate_member(&self, group_name: &str, member: &str) -> Result<(), String> {
         let grp = self
             .groups
             .get(group_name)
@@ -434,7 +522,14 @@ impl ProxyManager {
         if !grp.members.iter().any(|m| m == member) {
             return Err(format!("策略组 {group_name} 不包含成员 {member}"));
         }
-        *grp.current.write().unwrap() = member.to_string();
+        Ok(())
+    }
+
+    pub fn select_in_group(&self, group_name: &str, member: &str) -> Result<(), String> {
+        self.validate_member(group_name, member)?;
+        let group = &self.groups[group_name];
+        *group.current.write().unwrap() = member.to_string();
+        group.history.write().unwrap().consecutive = 0;
         Ok(())
     }
 
@@ -476,6 +571,35 @@ impl ProxyManager {
         }
     }
 
+    // Count actual outbound dials only. Probes, cancelled dials and intentional
+    // rejections must not cause a new round of background checks.
+    pub fn record_dial(&self, chain: &[String], ok: bool) {
+        let now = Instant::now();
+        for pair in chain.windows(2) {
+            let Some(group) = self.groups.get(&pair[0]) else {
+                continue;
+            };
+            if !matches!(group.config.kind, GroupKind::UrlTest | GroupKind::Fallback)
+                || *group.current.read().unwrap() != pair[1]
+            {
+                continue;
+            }
+            let mut history = group.history.write().unwrap();
+            let member = history.members.entry(pair[1].clone()).or_default();
+            let fresh = member
+                .last_dial
+                .is_some_and(|t| now.duration_since(t) < DIAL_WINDOW);
+            member.record(ok, now);
+            history.consecutive = if ok {
+                0
+            } else if fresh {
+                history.consecutive.saturating_add(1)
+            } else {
+                1
+            };
+        }
+    }
+
     // Lazy groups are eligible while selected (including nested AUTO) or
     // when a device/application rule used them in the last interval.
     pub fn due_groups(&self, target: &str) -> Vec<String> {
@@ -488,10 +612,12 @@ impl ProxyManager {
                 let interval = u64::from(g.interval);
                 matches!(g.config.kind, GroupKind::UrlTest | GroupKind::Fallback)
                     && !g.members.is_empty()
-                    && now.saturating_sub(*g.last_check.read().unwrap()) >= interval
-                    && (!g.config.lazy
-                        || active.contains(name)
-                        || now.saturating_sub(g.last_used.load(Ordering::Relaxed)) <= interval + 1)
+                    && (g.early_due(Instant::now())
+                        || (now.saturating_sub(*g.last_check.read().unwrap()) >= interval
+                            && (!g.config.lazy
+                                || active.contains(name)
+                                || now.saturating_sub(g.last_used.load(Ordering::Relaxed))
+                                    <= interval + 1)))
                     && g.checking.try_lock().is_ok()
             })
             .cloned()
@@ -505,6 +631,12 @@ impl ProxyManager {
     ) -> Result<HashMap<String, i64>, String> {
         let g = self.groups.get(group_name).ok_or("未找到策略组")?;
         let _guard = g.checking.try_lock().map_err(|_| "该策略组正在测速")?;
+        let now = Instant::now();
+        if g.early_due(now) {
+            let mut history = g.history.write().unwrap();
+            history.last_early = Some(now);
+            history.consecutive = 0;
+        }
         let url = if g.config.url.is_empty() {
             default_url
         } else {
@@ -555,13 +687,24 @@ impl ProxyManager {
             let (name, ms) = result.map_err(|_| "测速任务异常")?;
             results.insert(name, ms);
         }
-        self.latencies.write().unwrap().extend(results.iter().map(|(name, ms)| (name.clone(), *ms)));
+        self.latencies
+            .write()
+            .unwrap()
+            .extend(results.iter().map(|(name, ms)| (name.clone(), *ms)));
         g.finish_check(&results);
         Ok(results)
     }
 }
 
 impl GroupRuntime {
+    fn early_due(&self, now: Instant) -> bool {
+        let history = self.history.read().unwrap();
+        history.consecutive >= EARLY_FAILURES
+            && history
+                .last_early
+                .is_none_or(|last| now.duration_since(last) >= EARLY_COOLDOWN)
+    }
+
     fn finish_check(&self, results: &HashMap<String, i64>) {
         let mut current = self.current.write().unwrap();
         let mut available = self.members.iter().filter_map(|name| {
@@ -574,9 +717,24 @@ impl GroupRuntime {
         let first_success = self.healthy.swap(healthy, Ordering::Relaxed) == 0;
         match self.config.kind {
             GroupKind::UrlTest => {
-                if let Some((best, ms)) = available.min_by_key(|(_, ms)| *ms) {
-                    let old = results.get(&*current).copied().unwrap_or(-1);
-                    if first_success || old < 0 || old - ms > i64::from(self.tolerance) {
+                let now = Instant::now();
+                let mut history = self.history.write().unwrap();
+                for (name, &ms) in results {
+                    let sample = history.members.entry(name.clone()).or_default();
+                    sample.latency = (ms >= 0).then(|| match sample.latency {
+                        Some(prev) => (prev + ms + 1) / 2,
+                        None => ms,
+                    });
+                }
+                let score = |name: &String| history.members[name].score(now);
+                if let Some((best, _)) =
+                    available.min_by_key(|(name, ms)| if first_success { *ms } else { score(name) })
+                {
+                    let old_failed = results.get(&*current).is_none_or(|ms| *ms < 0);
+                    if first_success
+                        || old_failed
+                        || score(&current) - score(best) > i64::from(self.tolerance)
+                    {
                         *current = best.clone();
                     }
                 }
@@ -588,6 +746,7 @@ impl GroupRuntime {
             }
             _ => {}
         }
+        self.history.write().unwrap().consecutive = 0;
         // With no successful response retain the existing exit and retry next round.
         *self.last_check.write().unwrap() = now_secs();
     }
@@ -605,4 +764,94 @@ fn etld_plus_one(host: &str) -> &str {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::config::{Node, SubscriptionSource};
+
+    fn config() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.sources.push(SubscriptionSource {
+            id: "demo".into(),
+            nodes: ["A", "B"]
+                .into_iter()
+                .map(|name| Node {
+                    name: name.into(),
+                    kind: "socks5".into(),
+                    server: "demo.example.org".into(),
+                    port: 1080,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        cfg
+    }
+
+    fn manager(cfg: &AppConfig) -> ProxyManager {
+        ProxyManager::build(cfg, "127.0.0.1:53".parse().unwrap())
+    }
+
+    fn sample(g: &GroupRuntime, a: i64, b: i64) -> String {
+        g.finish_check(&HashMap::from([("A".into(), a), ("B".into(), b)]));
+        g.current.read().unwrap().clone()
+    }
+
+    #[test]
+    fn smooth_threshold_failure_and_ordered_fallback() {
+        let pm = manager(&config());
+        let g = &pm.groups["AUTO"];
+        assert_eq!(sample(g, 100, 90), "B");
+        // A's smoothed advantage is exactly the 50ms tolerance.
+        assert_eq!(sample(g, 20, 130), "B");
+        assert_eq!(sample(g, 20, 130), "A");
+        assert_eq!(sample(g, -1, 550), "B");
+        assert_eq!(sample(g, -1, -1), "B");
+        assert_eq!(sample(g, 90, 80), "B");
+        let fallback = &pm.groups["FALLBACK"];
+        assert_eq!(sample(fallback, 300, 50), "A");
+        assert_eq!(sample(fallback, -1, 50), "B");
+        assert_eq!(sample(fallback, -1, -1), "B");
+    }
+
+    #[test]
+    fn early_retry_uses_recent_dials_and_survives_unrelated_edits() {
+        let mut cfg = config();
+        let pm = manager(&cfg);
+        let g = &pm.groups["AUTO"];
+        assert_eq!(sample(g, 30, 100), "A");
+        let path = pm.resolve("PROXY", "").1;
+        for success in [false, false, true, false, false] {
+            pm.record_dial(&path, success);
+            assert!(!g.early_due(Instant::now()));
+        }
+        pm.record_dial(&path, false);
+        assert!(pm.due_groups("PROXY").contains(&"AUTO".to_string()));
+        let now = Instant::now();
+        g.history.write().unwrap().last_early = Some(now);
+        assert!(!g.early_due(now + Duration::from_secs(29)));
+        assert!(g.early_due(now + EARLY_COOLDOWN));
+        assert_eq!(sample(g, 30, 100), "B");
+        let history = g.history.read().unwrap();
+        assert_eq!(history.members["A"].score(now + DIAL_WINDOW), 30);
+        drop(history);
+        pm.record_latency("A", 30);
+        let unchanged = manager(&cfg);
+        unchanged.inherit_runtime(&pm);
+        assert!(!unchanged.due_groups("PROXY").contains(&"AUTO".to_string()));
+        assert_eq!(unchanged.get_latencies()["A"], 30);
+        cfg.sources[0].nodes[0].port += 1;
+        let changed = manager(&cfg);
+        changed.inherit_runtime(&pm);
+        assert!(changed.due_groups("PROXY").contains(&"AUTO".to_string()));
+        assert!(!changed.get_latencies().contains_key("A"));
+        assert!(changed.groups["AUTO"]
+            .history
+            .read()
+            .unwrap()
+            .members
+            .is_empty());
+    }
 }

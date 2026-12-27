@@ -119,9 +119,6 @@ impl AppState {
         let previous = self.proxies.read().unwrap().clone();
         let next_proxies = Arc::new(ProxyManager::build(&next, self.upstream_dns));
         next_proxies.inherit_runtime(&previous);
-        for (k, v) in previous.get_latencies() {
-            next_proxies.record_latency(&k, v);
-        }
 
         self.dns.update(next.dns.clone(), next_rules.clone());
         *self.rules.write().unwrap() = next_rules;
@@ -129,16 +126,21 @@ impl AppState {
         self.probe_epoch.send_replace(());
         self.telemetry.set_enabled(next.enabled);
         *self.config.write().unwrap() = next;
-        self.recheck_routes();
+        self.recheck_after(Some(&previous));
         self.serial.fetch_add(1, Ordering::Relaxed);
         self.sync_mixed_listener();
         Ok(())
     }
 
     pub fn recheck_routes(&self) {
+        self.recheck_after(None);
+    }
+
+    fn recheck_after(&self, previous: Option<&ProxyManager>) {
         let count = self.telemetry.recheck_routes(
             &self.rules.read().unwrap(),
             &self.proxies.read().unwrap(),
+            previous,
             &self.config.read().unwrap().mixed,
         );
         if count > 0 {
@@ -155,8 +157,8 @@ impl AppState {
             }
             return;
         }
-        if let Some((running_port, _)) = *guard {
-            if running_port == mixed.port {
+        if let Some((running_port, ref stop)) = *guard {
+            if running_port == mixed.port && !stop.is_closed() {
                 return;
             }
             if let Some((_, tx)) = guard.take() {
@@ -278,6 +280,116 @@ impl AppState {
         }
     }
 
+    pub fn refresh_jobs(&self, due_at: Option<i64>) -> Vec<(String, String)> {
+        let cfg = self.config.read().unwrap();
+        cfg.sources
+            .iter()
+            .filter(|s| {
+                s.enabled
+                    && !s.url.is_empty()
+                    && due_at.is_none_or(|now| {
+                        s.interval_hours > 0
+                            && now.saturating_sub(s.updated_at)
+                                >= i64::from(s.interval_hours) * 3600
+                    })
+            })
+            .map(|s| (s.id.clone(), s.title.clone()))
+            .collect()
+    }
+
+    // One path for scheduled, bulk and single refresh. Never hold a config
+    // lock across network I/O or commit a result to a different subscription.
+    pub async fn refresh_source(
+        self: &Arc<Self>,
+        id: &str,
+        require_enabled: bool,
+    ) -> Result<(), String> {
+        use crate::sub::{
+            apply_github_proxy, expand_proxy_providers, fetch_https, filter_nodes_by_regex,
+            parse_subscription_content,
+        };
+        let (original, opts, github, proxy) = {
+            let cfg = self.config.read().unwrap();
+            let src = cfg
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or("找不到订阅")?;
+            if src.url.is_empty() {
+                return Err("该来源为本地导入，没有 HTTPS 更新地址".into());
+            }
+            if require_enabled && !src.enabled {
+                return Err("订阅已停用".into());
+            }
+            let mut opts = src.options.clone();
+            if opts.user_agent.trim().is_empty() {
+                opts.user_agent.clone_from(&cfg.global_ua);
+            }
+            let (ob, _) = self.proxies.read().unwrap().resolve(&cfg.default_group, "");
+            let via = (cfg.enabled && ob.kind() != "direct").then_some(ob);
+            (src.url.clone(), opts, cfg.github_proxy.clone(), via)
+        };
+        let url = apply_github_proxy(&original, &github);
+        let mut via = if opts.via_proxy {
+            proxy.as_deref()
+        } else {
+            None
+        };
+        let (raw, usage) = match fetch_https(&url, &opts, self.upstream_dns, via).await {
+            Ok(data) => data,
+            Err(e) if proxy.is_some() => {
+                via = if via.is_some() {
+                    None
+                } else {
+                    proxy.as_deref()
+                };
+                fetch_https(&url, &opts, self.upstream_dns, via)
+                    .await
+                    .map_err(|_| e)?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut bundle = parse_subscription_content(&raw)?;
+        drop(raw);
+        let failed =
+            expand_proxy_providers(&mut bundle, &opts, &github, self.upstream_dns, via).await;
+        if failed > 0 {
+            return Err(format!("{failed} 个节点提供方更新失败，已保留旧配置"));
+        }
+        let mut cfg = self.config.read().unwrap().clone();
+        let src = cfg
+            .sources
+            .iter_mut()
+            .find(|s| s.id == id && s.url == original)
+            .ok_or("订阅已删除或地址已更改")?;
+        if require_enabled && !src.enabled {
+            return Err("订阅已停用".into());
+        }
+        let (mut nodes, _) =
+            filter_nodes_by_regex(bundle.nodes, &src.include_filter, &src.exclude_filter);
+        if nodes.is_empty() {
+            return Err("更新后节点为空（或全部被过滤规则排除），已保留旧配置".into());
+        }
+        for n in &mut nodes {
+            n.source_id = Some(src.id.clone());
+        }
+        src.skip_verify.retain(|name, hash| {
+            nodes.iter().any(|n| {
+                n.name == *name
+                    && n.fingerprint.is_none()
+                    && !src.pins.contains_key(name)
+                    && crate::config::compute_skip_binding(&src.id, &src.url, n) == *hash
+            })
+        });
+        src.nodes = nodes;
+        src.usage = usage;
+        src.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.apply_config(cfg, true)
+    }
+
     pub fn start_background_tasks(self: &Arc<Self>) {
         // 1. 2-second telemetry ticker (speed chart + idle connection reaper)
         let st1 = self.clone();
@@ -347,56 +459,10 @@ impl AppState {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let due: Vec<(String, String, crate::config::DownloadOptions)> = {
-                        let cfg = st2.config.read().unwrap();
-                        cfg.sources
-                            .iter()
-                            .filter(|s| {
-                                !s.url.is_empty()
-                                    && s.interval_hours > 0
-                                    && now_ts - s.updated_at >= (s.interval_hours as i64) * 3600
-                            })
-                            .map(|s| (s.id.clone(), s.url.clone(), s.options.clone()))
-                            .collect()
-                    };
-                    for (sid, url, opts) in due {
-                        let via = if opts.via_proxy {
-                            let cfg = st2.config.read().unwrap();
-                            let pm = st2.proxies.read().unwrap();
-                            let (ob, _) = pm.resolve(&cfg.default_group, "");
-                            if ob.kind() != "direct" { Some(ob) } else { None }
-                        } else {
-                            None
-                        };
-                        if let Ok((raw, usage)) = crate::sub::fetch_https(
-                            &url,
-                            &opts,
-                            st2.upstream_dns,
-                            via.as_deref(),
-                        )
-                        .await
-                        {
-                            if let Ok(bundle) = crate::sub::parse_subscription_content(&raw) {
-                                let mut cfg = st2.config.read().unwrap().clone();
-                                if let Some(src) = cfg.sources.iter_mut().find(|x| x.id == sid) {
-                                    let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
-                                        bundle.nodes,
-                                        &src.include_filter,
-                                        &src.exclude_filter,
-                                    );
-                                    if !nodes.is_empty() {
-                                        for n in &mut nodes {
-                                            n.source_id = Some(src.id.clone());
-                                        }
-                                        src.nodes = nodes;
-                                        src.usage = usage;
-                                        src.updated_at = now_ts;
-                                    }
-                                }
-                                if st2.apply_config(cfg, true).is_ok() {
-                                    st2.telemetry.log("切换", "定时更新", "自动更新订阅成功");
-                                }
-                            }
+                    for (id, title) in st2.refresh_jobs(Some(now_ts)) {
+                        match st2.refresh_source(&id, true).await {
+                            Ok(()) => st2.telemetry.log("切换", "定时更新", &format!("{title} 更新成功")),
+                            Err(_) => st2.telemetry.log("警告", "定时更新", &format!("{title} 更新失败，保留旧配置")),
                         }
                     }
                 }

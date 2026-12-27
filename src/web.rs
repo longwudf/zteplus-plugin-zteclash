@@ -354,7 +354,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 .proxies
                 .read()
                 .unwrap()
-                .select_in_group(&input.group, &input.member);
+                .validate_member(&input.group, &input.member);
             if let Err(fast_err) = fast_res {
                 // Allow selecting any active outbound node or non-cyclic strategy group directly
                 // inside a Select group (e.g. from the homepage node dropdown when a Select group
@@ -423,7 +423,13 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             if let Some(g) = cfg.groups.iter_mut().find(|x| x.name == input.group) {
                 g.selected = Some(input.member.clone());
             }
-            let _ = cfg.save_to(&state.config_path);
+            if let Err(e) = cfg.save_to(&state.config_path) {
+                return err_resp(e);
+            }
+            // No await between validation, persistence and runtime selection.
+            if let Err(e) = state.proxies.read().unwrap().select_in_group(&input.group, &input.member) {
+                return err_resp(e);
+            }
             *state.config.write().unwrap() = cfg;
             state.recheck_routes();
             state.serial.fetch_add(1, Ordering::Relaxed);
@@ -460,6 +466,12 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             struct In {
                 groups: Vec<ProxyGroupConfig>,
                 default_group: Option<String>,
+                rename: Option<Rename>,
+            }
+            #[derive(Deserialize)]
+            struct Rename {
+                from: String,
+                to: String,
             }
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("策略组格式无效");
@@ -483,6 +495,47 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     }
                 }
             }
+            // Older panels only send the replacement list. Infer an unambiguous
+            // name-only edit, never guess when several groups have changed.
+            let rename = input.rename.or_else(|| {
+                let mut removed = cfg.groups.iter().filter(|g| !names.contains(g.name.as_str()));
+                let mut added = input.groups.iter().filter(|g| !cfg.groups.iter().any(|p| p.name == g.name));
+                let (old, new) = (removed.next()?, added.next()?);
+                let mut expected = old.clone();
+                expected.name.clone_from(&new.name);
+                (removed.next().is_none() && added.next().is_none() && expected == *new)
+                    .then(|| Rename { from: old.name.clone(), to: new.name.clone() })
+            });
+            // A deleted target cannot be left dangling in another policy.
+            for old in &cfg.groups {
+                let name = &old.name;
+                if names.contains(name.as_str()) || rename.as_ref().is_some_and(|r| &r.from == name) {
+                    continue;
+                }
+                if cfg.devices.iter().any(|d| &d.target == name)
+                    || cfg.rules.custom_rules.iter().any(|r| &r.target == name)
+                    || cfg.rules.app_groups.values().any(|target| target == name)
+                    || &cfg.mixed.exit_target == name
+                    || input.groups.iter().any(|g| g.proxies.contains(name) || g.selected.as_ref() == Some(name))
+                {
+                    return err_resp(format!("策略组 {name} 仍被引用，请先更改使用它的规则或策略组"));
+                }
+            }
+            if let Some(rename) = &rename {
+                if state.proxies.read().unwrap().outbounds.contains_key(&rename.to) {
+                    return err_resp("新名称与节点或内置出口重名");
+                }
+                if !cfg.groups.iter().any(|g| g.name == rename.from)
+                    || names.contains(rename.from.as_str())
+                    || !names.contains(rename.to.as_str())
+                    || cfg.groups.iter().any(|g| g.name == rename.to)
+                {
+                    return err_resp("策略组改名信息已过期，请刷新后重试");
+                }
+                if cfg.default_group == rename.from {
+                    cfg.default_group = rename.to.clone();
+                }
+            }
             if let Some(default) = input.default_group {
                 if !names.contains(default.as_str()) {
                     return err_resp("默认策略组不存在");
@@ -493,6 +546,9 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 return err_resp("请先将其他策略组设为默认，再删除此组");
             }
             cfg.groups = input.groups;
+            if let Some(rename) = rename {
+                cfg.rename_target(&rename.from, &rename.to);
+            }
             match state.apply_config(cfg, true) {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
                 Err(e) => err_resp(e),
@@ -1033,111 +1089,16 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             }
         }
         ("POST", "/api/sources/refresh_all") => {
-            let (jobs, gh_proxy, via) = {
-                let cfg = state.config.read().unwrap();
-                let list: Vec<(String, String, String, crate::config::DownloadOptions)> = cfg
-                    .sources
-                    .iter()
-                    .filter(|s| s.enabled && !s.url.is_empty())
-                    .map(|s| {
-                        let mut opts = s.options.clone();
-                        if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
-                            opts.user_agent = cfg.global_ua.clone();
-                        }
-                        (
-                            s.id.clone(),
-                            s.title.clone(),
-                            crate::sub::apply_github_proxy(&s.url, &cfg.github_proxy),
-                            opts,
-                        )
-                    })
-                    .collect();
-                let via = {
-                    let pm = state.proxies.read().unwrap();
-                    let (ob, _) = pm.resolve(&cfg.default_group, "");
-                    if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
-                };
-                (list, cfg.github_proxy.clone(), via)
-            };
-            let mut updated = 0usize;
-            let mut failed = 0usize;
-            let mut errors: Vec<String> = Vec::new();
-            let mut results: Vec<(String, Vec<crate::config::Node>, crate::config::SubscriptionUsage)> = Vec::new();
-
-            for (id, title, url, opts) in jobs {
-                let primary = if opts.via_proxy { via.as_deref() } else { None };
-                let fetched = match fetch_https(&url, &opts, state.upstream_dns, primary).await {
-                    Ok(v) => Ok(v),
-                    Err(e) => {
-                        let fallback = if opts.via_proxy { None } else { via.as_deref() };
-                        if fallback.is_some() || opts.via_proxy {
-                            fetch_https(&url, &opts, state.upstream_dns, fallback)
-                                .await
-                                .map_err(|_| e)
-                        } else {
-                            Err(e)
-                        }
-                    }
-                };
-                match fetched {
-                    Ok((raw, usage)) => match parse_subscription_content(&raw) {
-                        Ok(mut bundle) => {
-                            if !bundle.proxy_providers.is_empty() {
-                                crate::sub::expand_proxy_providers(
-                                    &mut bundle,
-                                    &opts,
-                                    &gh_proxy,
-                                    state.upstream_dns,
-                                    primary,
-                                )
-                                .await;
-                            }
-                            results.push((id, bundle.nodes, usage));
-                            updated += 1;
-                        }
-                        Err(e) => {
-                            failed += 1;
-                            errors.push(format!("{title}: {e}"));
-                        }
-                    },
-                    Err(e) => {
-                        failed += 1;
-                        errors.push(format!("{title}: {e}"));
-                    }
-                }
-            }
-            if !results.is_empty() {
-                let mut cfg = state.config.read().unwrap().clone();
-                let now_ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                for (id, raw_nodes, usage) in results {
-                    if let Some(src) = cfg.sources.iter_mut().find(|s| s.id == id) {
-                        let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
-                            raw_nodes,
-                            &src.include_filter,
-                            &src.exclude_filter,
-                        );
-                        if !nodes.is_empty() {
-                            for n in &mut nodes {
-                                n.source_id = Some(src.id.clone());
-                            }
-                            src.nodes = nodes;
-                            src.usage = usage;
-                            src.updated_at = now_ts;
-                        }
-                    }
-                }
-                if let Err(e) = state.apply_config(cfg, true) {
-                    return err_resp(e);
+            let mut updated = 0;
+            let mut errors = Vec::new();
+            for (id, title) in state.refresh_jobs(None) {
+                match state.refresh_source(&id, true).await {
+                    Ok(()) => updated += 1,
+                    Err(e) => errors.push(format!("{title}: {e}")),
                 }
             }
             ok_resp(serde_json::json!({
-                "ok": true,
-                "updated": updated,
-                "failed": failed,
-                "errors": errors,
+                "ok": true, "updated": updated, "failed": errors.len(), "errors": errors,
             }))
         }
         ("POST", "/api/sources/options") => {
@@ -1309,7 +1270,11 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             };
             let host_hit = dns_cfg.hosts.get(&domain).cloned();
             let will_fake = host_hit.is_none() && dns_cfg.fake_ip && allow_fake && rules.should_fake_ip(&domain);
-            let upstream_res = crate::netutil::dns_query_simple(state.upstream_dns, &domain, 1).await;
+            let upstream_res = if host_hit.is_some() {
+                Ok(Vec::new())
+            } else {
+                state.dns.diagnose(&domain).await
+            };
             let ms = started.elapsed().as_millis() as u64;
             let ips: Vec<String> = upstream_res
                 .as_ref()
@@ -1427,88 +1392,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("参数无效");
             };
-            let (url, opts) = {
-                let cfg = state.config.read().unwrap();
-                let Some(s) = cfg.sources.iter().find(|x| x.id == input.id) else {
-                    return err_resp("找不到订阅");
-                };
-                if s.url.is_empty() {
-                    return err_resp("该来源为本地导入，没有 HTTPS 更新地址");
-                }
-                let eff_url = crate::sub::apply_github_proxy(&s.url, &cfg.github_proxy);
-                let mut opts = s.options.clone();
-                if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
-                    opts.user_agent = cfg.global_ua.clone();
-                }
-                (eff_url, opts)
-            };
-            let active_proxy = {
-                let cfg = state.config.read().unwrap();
-                let pm = state.proxies.read().unwrap();
-                let (ob, _) = pm.resolve(&cfg.default_group, "");
-                if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
-            };
-            let primary = if opts.via_proxy { active_proxy.as_deref() } else { None };
-            let (raw, usage) = match fetch_https(&url, &opts, state.upstream_dns, primary).await {
-                Ok(v) => v,
-                Err(e) => {
-                    let fallback = if opts.via_proxy { None } else { active_proxy.as_deref() };
-                    if fallback.is_some() || opts.via_proxy {
-                        match fetch_https(&url, &opts, state.upstream_dns, fallback).await {
-                            Ok(v) => v,
-                            Err(_) => return err_resp(e),
-                        }
-                    } else {
-                        return err_resp(e);
-                    }
-                }
-            };
-            let via = if opts.via_proxy { active_proxy } else { None };
-            let mut bundle = match parse_subscription_content(&raw) {
-                Ok(b) => b,
-                Err(e) => return err_resp(e),
-            };
-            if !bundle.proxy_providers.is_empty() {
-                let gh_proxy = state.config.read().unwrap().github_proxy.clone();
-                crate::sub::expand_proxy_providers(
-                    &mut bundle,
-                    &opts,
-                    &gh_proxy,
-                    state.upstream_dns,
-                    via.as_deref(),
-                )
-                .await;
-            }
-            let mut cfg = state.config.read().unwrap().clone();
-            if let Some(src) = cfg.sources.iter_mut().find(|x| x.id == input.id) {
-                let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
-                    bundle.nodes,
-                    &src.include_filter,
-                    &src.exclude_filter,
-                );
-                if nodes.is_empty() {
-                    return err_resp("更新后节点为空（或全部被过滤规则排除），已保留旧配置");
-                }
-                for n in &mut nodes {
-                    n.source_id = Some(src.id.clone());
-                }
-                // Prune skip_verify entries whose endpoint changed or gained a pin
-                src.skip_verify.retain(|name, hash| {
-                    nodes.iter().any(|n| {
-                        n.name == *name
-                            && n.fingerprint.is_none()
-                            && !src.pins.contains_key(name)
-                            && compute_skip_binding(&src.id, &src.url, n) == *hash
-                    })
-                });
-                src.nodes = nodes;
-                src.usage = usage;
-                src.updated_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-            }
-            match state.apply_config(cfg, true) {
+            match state.refresh_source(&input.id, false).await {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
                 Err(e) => err_resp(e),
             }
@@ -1780,7 +1664,9 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                         "direct" => RunMode::Direct,
                         _ => RunMode::Rule,
                     };
-                    let _ = state.apply_config(cfg, true);
+                    if let Err(e) = state.apply_config(cfg, true) {
+                        return err_resp(e);
+                    }
                 }
             }
             (204, serde_json::json!({}))
@@ -1883,6 +1769,13 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
     let lats = pm.get_latencies();
     let (active_ob, active_chain) = pm.resolve(cfg.active_target(), "");
 
+    // Fast member changes do not rebuild the manager. Return the persisted
+    // selections so a later edit of another group cannot revert them.
+    let mut groups = pm.snapshots();
+    for (group, saved) in groups.iter_mut().zip(&cfg.groups) {
+        group.config.selected.clone_from(&saved.selected);
+    }
+
     let sources_view: Vec<_> = cfg
         .sources
         .iter()
@@ -1962,7 +1855,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         "profile": state.profile_name,
         "slot_capacity": state.slot_capacity,
         "serial": state.serial.load(Ordering::Relaxed),
-        "groups": pm.snapshots(),
+        "groups": groups,
         "nodes": nodes_view,
         "sources": sources_view,
         "rules": cfg.rules,
@@ -2601,5 +2494,293 @@ mod overview_api_tests {
 
         let _ = std::fs::remove_file(&state.config_path);
         let _ = std::fs::remove_dir(dir);
+    }
+}
+
+#[cfg(test)]
+mod routing_and_refresh_tests {
+    use super::*;
+    use crate::config::*;
+    use crate::rules::RuleEngine;
+    fn app() -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(random_hex(10));
+        AppState::init(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:53".parse().unwrap(),
+            dir.clone(),
+            dir,
+            String::new(),
+        )
+    }
+    fn post(path: &str, body: serde_json::Value) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            headers: HashMap::new(),
+            query: HashMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+    #[test]
+    fn disabled_access_control_ignores_saved_device_rules() {
+        let mut c = AppConfig::default();
+        c.enabled = true;
+        c.mode = RunMode::Global;
+        c.traffic.lan_ac_mode = "off".into();
+        c.devices.push(DeviceRule {
+            label: String::new(),
+            key: "192.168.1.55".into(),
+            target: "DIRECT".into(),
+        });
+        let r = RuleEngine::compile(&c, HashMap::new());
+        let d = r.evaluate(
+            "example.com",
+            None,
+            443,
+            Some("192.168.1.55".parse().unwrap()),
+            None,
+        );
+        assert_eq!(d.target, c.default_group, "{}", d.rule);
+    }
+    #[test]
+    fn port_80_only_still_maps_domains() {
+        let mut c = AppConfig::default();
+        c.enabled = true;
+        c.mode = RunMode::Rule;
+        c.rules.preset = RulePreset::BypassCn;
+        c.traffic.common_ports = vec![80];
+        let r = RuleEngine::compile(&c, HashMap::new());
+        assert!(r.evaluate("example.com", None, 80, None, None).is_proxy);
+        assert!(
+            r.needs_mapping("example.com"),
+            "port 80 proxies but DNS mapping off"
+        );
+    }
+    #[tokio::test]
+    async fn overview_preserves_next_round_robin_member() {
+        let s = app();
+        let mut c = AppConfig::default();
+        c.enabled = true;
+        c.mode = RunMode::Global;
+        c.groups = vec![ProxyGroupConfig {
+            name: "RR".into(),
+            kind: GroupKind::LoadBalance,
+            proxies: vec!["A".into(), "B".into()],
+            strategy: LoadBalanceStrategy::RoundRobin,
+            ..Default::default()
+        }];
+        c.default_group = "RR".into();
+        c.sources.push(SubscriptionSource {
+            id: "sub".into(),
+            enabled: true,
+            nodes: ["A", "B"]
+                .iter()
+                .map(|n| Node {
+                    name: n.to_string(),
+                    kind: "socks5".into(),
+                    server: "127.0.0.1".into(),
+                    port: 1080,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        s.apply_config(c, false).unwrap();
+        let next = || {
+            s.proxies
+                .read()
+                .unwrap()
+                .resolve_route("RR", "", Some(&[]))
+                .0
+                .name()
+                .to_owned()
+        };
+        let before = next();
+        let _ = overview_response(&s);
+        assert_eq!(next(), before);
+    }
+    #[tokio::test]
+    async fn rename_preserves_routing_references() {
+        let s = app();
+        let mut c = AppConfig::default();
+        c.enabled = true;
+        c.mode = RunMode::Rule;
+        c.traffic.lan_ac_mode = "blacklist".into();
+        c.devices.push(DeviceRule {
+            label: String::new(),
+            key: "192.168.1.55".into(),
+            target: "Old".into(),
+        });
+        let mut g = ProxyGroupConfig {
+            name: "Old".into(),
+            kind: GroupKind::Select,
+            proxies: vec!["REJECT".into()],
+            ..Default::default()
+        };
+        c.groups = vec![g.clone()];
+        c.default_group = "Old".into();
+        c.mixed.exit_target = "Old".into();
+        c.rules.app_groups.insert("dev".into(), "Old".into());
+        c.rules.custom_rules.push(CustomRule {
+            kind: "DOMAIN".into(),
+            value: "example.org".into(),
+            target: "Old".into(),
+            no_resolve: false,
+        });
+        s.apply_config(c, false).unwrap();
+        let route = || {
+            let d = s.rules.read().unwrap().evaluate(
+                "example.com",
+                None,
+                443,
+                Some("192.168.1.55".parse().unwrap()),
+                None,
+            );
+            s.proxies
+                .read()
+                .unwrap()
+                .resolve(&d.target, "")
+                .0
+                .name()
+                .to_owned()
+        };
+        assert_eq!(route(), "REJECT");
+        let deleted = post(
+            "/api/groups/save",
+            serde_json::json!({
+                "groups":[{"name":"Other","type":"select","proxies":["DIRECT"]}],
+                "default_group":"Other"
+            }),
+        );
+        assert_eq!(dispatch_api(&deleted, &s).await.0, 400);
+        assert_eq!(route(), "REJECT");
+        g.name = "New".into();
+        let resp = dispatch_api(
+            &post(
+                "/api/groups/save",
+                serde_json::json!({"groups":[g],"default_group":"New","rename":{"from":"Old","to":"New"}}),
+            ),
+            &s,
+        )
+        .await;
+        assert_eq!(resp.0, 200);
+        let saved = AppConfig::load_from(&s.config_path).unwrap();
+        assert_eq!(saved.devices[0].target, "New");
+        assert_eq!(saved.mixed.exit_target, "New");
+        assert_eq!(saved.rules.app_groups["dev"], "New");
+        assert_eq!(saved.rules.custom_rules[0].target, "New");
+        assert_eq!(
+            s.proxies.read().unwrap().resolve("Old", "").0.name(),
+            "REJECT"
+        );
+        let actual = route();
+        g.name = "Restored".into();
+        let legacy = post(
+            "/api/groups/save",
+            serde_json::json!({"groups":[g],"default_group":"Restored"}),
+        );
+        assert_eq!(dispatch_api(&legacy, &s).await.0, 200);
+        assert_eq!(s.config.read().unwrap().devices[0].target, "Restored");
+        std::fs::remove_file(&s.config_path).unwrap();
+        std::fs::remove_dir(&s.data_dir).unwrap();
+        assert_eq!(actual, "REJECT");
+    }
+    #[tokio::test]
+    async fn scheduled_and_bulk_refresh_expand_providers_and_count_only_commits() {
+        let state = app();
+        let mut cfg = AppConfig::default();
+        let url = "https://example.org/root.yaml";
+        let provider = "https://example.org/list.yaml";
+        let source = |name: &str| SubscriptionSource {
+            id: name.into(),
+            title: name.into(),
+            url: url.into(),
+            interval_hours: 1,
+            nodes: vec![Node {
+                name: "old".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.sources = vec![source("ok"), source("filtered"), source("disabled")];
+        cfg.sources[1].include_filter = "^NoMatch$".into();
+        cfg.sources[2].enabled = false;
+        state.apply_config(cfg, false).unwrap();
+        assert_eq!(state.refresh_jobs(Some(3600)).len(), 2);
+        assert!(state.refresh_jobs(Some(3599)).is_empty());
+        assert!(state.refresh_source("disabled", true).await.is_err());
+        let root = format!("proxy-providers:\n  demo:\n    type: http\n    url: {provider}\n");
+        let list =
+            "proxies:\n  - { name: HK, type: socks5, server: demo.example.org, port: 1080 }\n";
+        let responses = HashMap::from([
+            (url.to_string(), root.into_bytes()),
+            (provider.to_string(), list.as_bytes().to_vec()),
+        ]);
+        crate::sub::TEST_RESPONSES
+            .scope(responses, async {
+                state.refresh_source("ok", true).await.unwrap();
+                let saved = AppConfig::load_from(&state.config_path).unwrap();
+                assert_eq!(saved.sources[0].nodes[0].name, "HK");
+                assert_eq!(saved.sources[0].nodes[0].source_id.as_deref(), Some("ok"));
+                let (_, res) = dispatch_api(
+                    &post("/api/sources/refresh_all", serde_json::json!({})),
+                    &state,
+                )
+                .await;
+                assert_eq!(res["updated"], 1, "{res}");
+                assert_eq!(res["failed"], 1);
+                let saved = AppConfig::load_from(&state.config_path).unwrap();
+                for src in &saved.sources[1..] {
+                    assert_eq!(src.nodes[0].name, "old");
+                    assert_eq!(src.updated_at, 0);
+                }
+            })
+            .await;
+        std::fs::remove_file(&state.config_path).unwrap();
+        std::fs::remove_dir(&state.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_listener_can_retry_after_bind_failure() {
+        let s = app();
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = busy.local_addr().unwrap();
+        let mut c = AppConfig::default();
+        c.mixed.enabled = true;
+        c.mixed.port = addr.port();
+        s.apply_config(c.clone(), false).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(busy);
+        s.apply_config(c, false).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        TcpStream::connect(addr).await.expect("retry failed");
+    }
+    #[tokio::test]
+    async fn failed_save_leaves_runtime_selection_intact() {
+        let s = app();
+        let mut c = AppConfig::default();
+        c.groups = vec![ProxyGroupConfig {
+            name: "Main".into(),
+            kind: GroupKind::Select,
+            proxies: vec!["DIRECT".into(), "REJECT".into()],
+            ..Default::default()
+        }];
+        s.apply_config(c, false).unwrap();
+        std::fs::create_dir_all(&s.config_path).unwrap();
+        let res = dispatch_api(
+            &post(
+                "/api/groups/select",
+                serde_json::json!({"group":"Main","member":"REJECT"}),
+            ),
+            &s,
+        )
+        .await;
+        std::fs::remove_dir(&s.config_path).unwrap();
+        std::fs::remove_dir(&s.data_dir).unwrap();
+        assert_ne!(res.0, 200, "{}", res.1);
+        assert_eq!(
+            s.proxies.read().unwrap().resolve("Main", "").0.name(),
+            "DIRECT"
+        );
     }
 }

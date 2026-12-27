@@ -435,7 +435,7 @@ pub async fn resolve_host_ips(
 }
 
 /// Minimal pure-Rust UDP DNS A/AAAA query helper (zero extra dependencies).
-pub async fn dns_query_simple(server: SocketAddr, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
+pub fn dns_question(host: &str, qtype: u16) -> io::Result<Vec<u8>> {
     let mut pkt = Vec::with_capacity(64);
     let txid: u16 = rand::random();
     pkt.extend_from_slice(&txid.to_be_bytes());
@@ -451,7 +451,11 @@ pub async fn dns_query_simple(server: SocketAddr, host: &str, qtype: u16) -> io:
     pkt.push(0);
     pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
+    Ok(pkt)
+}
 
+pub async fn dns_query_simple(server: SocketAddr, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
+    let pkt = dns_question(host, qtype)?;
     let bind_addr: SocketAddr = if server.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
     } else {
@@ -463,8 +467,11 @@ pub async fn dns_query_simple(server: SocketAddr, host: &str, qtype: u16) -> io:
     let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns timeout"))??;
-    let buf = &resp[..n];
-    if buf.len() < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+    dns_answer_ips(&pkt, &resp[..n])
+}
+
+pub fn dns_answer_ips(pkt: &[u8], buf: &[u8]) -> io::Result<Vec<IpAddr>> {
+    if buf.len() < 12 || buf.get(..2) != pkt.get(..2) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad dns header"));
     }
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;

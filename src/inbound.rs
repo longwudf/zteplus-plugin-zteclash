@@ -479,10 +479,14 @@ where
     let target = route.target.clone();
     state.proxies.read().unwrap().note_use(&chain);
     let (id, up, down, mut close) = state.telemetry.register_flow(
-        route, chain, outbound.name().to_string(), rule, via.to_string(),
+        route, chain.clone(), outbound.name().to_string(), rule, via.to_string(),
     );
     let transfer = async {
-        let mut remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
+        let dial = tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await;
+        if !matches!(outbound.kind(), "direct" | "reject" | "reject-drop") {
+            state.proxies.read().unwrap().record_dial(&chain, matches!(dial, Ok(Ok(_))));
+        }
+        let mut remote = match dial {
             Ok(Ok(s)) => s,
             _ => {
                 state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
@@ -548,5 +552,156 @@ where
                     .fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::config::*;
+
+    struct LocalProbe;
+    impl Outbound for LocalProbe {
+        fn name(&self) -> &str {
+            "B"
+        }
+        fn kind(&self) -> &str {
+            "socks5"
+        }
+        fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> crate::outbound::DialFuture<'a> {
+            Box::pin(async {
+                let (client, mut server) = tokio::io::duplex(512);
+                tokio::spawn(async move {
+                    let mut req = [0; 512];
+                    let n = server.read(&mut req).await.unwrap();
+                    assert!(req[..n].starts_with(b"GET /generate_204 "));
+                    server
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                });
+                Ok(Box::new(client) as crate::transport::BoxStream)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_flows_trigger_early_probe_and_select_working_exit() {
+        let dir = std::env::temp_dir().join(format!("probe-{}", rand::random::<u64>()));
+        let state = AppState::init(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:53".parse().unwrap(),
+            dir.clone(),
+            dir,
+            String::new(),
+        );
+        let mut cfg = AppConfig::default();
+        cfg.enabled = true;
+        cfg.mode = RunMode::Global;
+        cfg.groups[1].url = "http://example.org/generate_204".into();
+        cfg.sources.push(SubscriptionSource {
+            id: "probe".into(),
+            nodes: ["A", "B"]
+                .iter()
+                .map(|name| Node {
+                    name: name.to_string(),
+                    kind: "socks5".into(),
+                    server: "127.0.0.1".into(),
+                    port: 1080,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        state.apply_config(cfg.clone(), false).unwrap();
+        let mut manager = ProxyManager::build(&cfg, state.upstream_dns);
+        // A cannot connect to a private relay. B responds in memory.
+        manager.outbounds.insert("B".into(), Arc::new(LocalProbe));
+        *manager.groups["AUTO"].last_check.write().unwrap() = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let pm = Arc::new(manager);
+        *state.proxies.write().unwrap() = pm.clone();
+        for attempt in 1..=3 {
+            let (client, _peer) = tokio::io::duplex(128);
+            let route = FlowRoute::mixed(
+                &state,
+                TargetAddr::Domain("example.org".into(), 443),
+                "192.168.1.2".parse().unwrap(),
+            );
+            forward_tcp(client, state.clone(), route, Protocol::Connect)
+                .await
+                .unwrap();
+            assert_eq!(
+                pm.due_groups("PROXY").contains(&"AUTO".to_string()),
+                attempt == 3
+            );
+        }
+        state.schedule_checks();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pm.resolve("PROXY", "").0.name() != "B" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pm.get_latencies()["A"], -1);
+        assert!(pm.get_latencies()["B"] > 0);
+        assert!(pm.due_groups("PROXY").is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_name_different_port_invalidates_only_changed_exit() {
+        let dir = std::env::temp_dir().join(format!("audit-{}", rand::random::<u64>()));
+        let s = AppState::init(
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1:53".parse().unwrap(),
+            dir.clone(),
+            dir,
+            String::new(),
+        );
+        let mut c = AppConfig::default();
+        c.enabled = true;
+        c.mode = RunMode::Global;
+        c.sources.push(SubscriptionSource {
+            id: "sub".into(),
+            enabled: true,
+            nodes: vec![Node {
+                name: "HK".into(),
+                kind: "socks5".into(),
+                server: "127.0.0.1".into(),
+                port: 1080,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        s.apply_config(c.clone(), false).unwrap();
+        let f = FlowRoute {
+            target: TargetAddr::Domain("example.com".into(), 443),
+            original_ip: None,
+            client: "192.168.1.55".parse().unwrap(),
+            mac: None,
+            transparent: true,
+        };
+        let (out, chain, rule) = f.resolve(
+            &s.rules.read().unwrap(),
+            &s.proxies.read().unwrap(),
+            &c.mixed,
+            None,
+        );
+        assert_eq!(out.name(), "HK");
+        let (id, _, _, mut closed) =
+            s.telemetry
+                .register_flow(f, chain, out.name().into(), rule, "test".into());
+        s.telemetry.mark_connected(id);
+        s.apply_config(c.clone(), false).unwrap();
+        assert!(closed.try_recv().is_err());
+        c.sources[0].nodes[0].port = 2080;
+        s.apply_config(c, false).unwrap();
+        assert!(
+            closed.try_recv().is_ok(),
+            "old flow retained after endpoint change"
+        );
     }
 }

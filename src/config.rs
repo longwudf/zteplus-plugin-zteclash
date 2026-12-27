@@ -304,7 +304,7 @@ pub enum LoadBalanceStrategy {
     RoundRobin,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProxyGroupConfig {
     pub name: String,
     #[serde(rename = "type")]
@@ -905,6 +905,34 @@ impl AppConfig {
             format!("替换配置文件失败: {e}")
         })?;
         Ok(())
+    }
+
+    // Update all routing references in the same transaction as the group list.
+    pub fn rename_target(&mut self, from: &str, to: &str) {
+        let rename = |target: &mut String| {
+            if target.trim() == from {
+                *target = to.to_owned();
+            }
+        };
+        rename(&mut self.default_group);
+        rename(&mut self.mixed.exit_target);
+        for group in &mut self.groups {
+            for member in &mut group.proxies {
+                rename(member);
+            }
+            if let Some(selected) = &mut group.selected {
+                rename(selected);
+            }
+        }
+        for device in &mut self.devices {
+            rename(&mut device.target);
+        }
+        for rule in &mut self.rules.custom_rules {
+            rename(&mut rule.target);
+        }
+        for target in self.rules.app_groups.values_mut() {
+            rename(target);
+        }
     }
 
     pub fn ensure_default_groups(&mut self) {

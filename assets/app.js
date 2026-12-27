@@ -838,6 +838,7 @@
     $("dnsFilterV6").checked = !!d.filter_ipv6;
     $("dnsFilterHttps").checked = !!d.filter_https_svcb;
     $("dnsFakeMode").value = d.fake_ip_filter_mode || "blacklist";
+    $("dnsFallbacks").value = (d.fallback_upstreams || []).join("\n");
     $("dnsUpstreams").value = (d.custom_upstreams || []).join("\n");
     $("dnsFakeFilter").value = (d.fake_ip_filter || []).join("\n");
     $("dnsHosts").value = Object.entries(d.hosts || {}).map(([k, v]) => `${k} ${v}`).join("\n");
@@ -1193,9 +1194,9 @@
     const data = await api("status");
     if (request !== statusRequest || (state && data.serial < state.serial)) return;
     overviewEpoch++;
-    const prevLats = state?._latencies || {};
     state = data;
-    state._latencies = prevLats;
+    state._latencies = Object.fromEntries((data.nodes || [])
+      .filter(n => n.latency != null).map(n => [n.name, n.latency]));
     renderOverview();
     renderProxiesWall();
     renderPanelRules();
@@ -1208,7 +1209,7 @@
     try {
       const wantConns = forceDetails || (activeTab === "panel" && activeSub.panel === "p-conns");
       const m = await api("metrics" + (wantConns ? "?details=1" : ""));
-      if (state && m.latencies) Object.assign(state._latencies, m.latencies);
+      if (state && m.latencies && m.serial >= state.serial) state._latencies = m.latencies;
       if (state && m.serial > state.serial && !pending.length) await syncOverview();
       const last = m.history && m.history.length ? m.history[m.history.length - 1] : { up: 0, down: 0 };
       $("stDown").textContent = fmtBytes(last.down) + "/s";
@@ -1559,7 +1560,8 @@
       }
       const makeDefault = $("geDefault").checked || old?.name === state.default_group;
       try {
-        await api("groups/save", { groups: next, default_group: makeDefault ? name : undefined });
+        await api("groups/save", { groups: next, default_group: makeDefault ? name : undefined,
+          rename: old && old.name !== name ? { from: old.name, to: name } : undefined });
         $("groupEditor").hidden = true; openGroups.add(name);
         toast("策略组已保存"); await loadStatus();
         if (state.enabled && (cfg.type === "url-test" || cfg.type === "fallback")) {
@@ -1667,7 +1669,7 @@
             filter_https_svcb: $("dnsFilterHttps").checked,
             fake_ip_filter_mode: $("dnsFakeMode").value,
             custom_upstreams: $("dnsUpstreams").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
-            fallback_upstreams: [], nameserver_policy,
+            fallback_upstreams: $("dnsFallbacks").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean), nameserver_policy,
             fake_ip_filter: $("dnsFakeFilter").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
             hosts,
           },

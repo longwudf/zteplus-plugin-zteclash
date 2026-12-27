@@ -227,6 +227,7 @@ pub struct RuleEngine {
     pub extra_direct_exact: HashSet<String>,
     pub extra_direct_suffix: HashSet<String>,
     pub custom_rules: Vec<CompiledRule>,
+    dynamic_mapping: bool,
     pub device_rules: HashMap<String, String>, // normalized MAC or IP -> target
     pub lan_ac_mode: String,                   // off | blacklist | whitelist
     pub common_ports: HashSet<u16>,
@@ -302,19 +303,29 @@ impl RuleEngine {
         for entry in &cfg.rules.extra_direct {
             insert_domain_entry(entry, &mut extra_direct_exact, &mut extra_direct_suffix);
         }
-        let custom_rules = cfg
+        let custom_rules: Vec<_> = cfg
             .rules
             .custom_rules
             .iter()
             .filter_map(CompiledRule::compile)
             .collect();
         let mut device_rules = HashMap::new();
-        for d in &cfg.devices {
+        for d in cfg.devices.iter().filter(|_| cfg.traffic.lan_ac_mode != "off") {
             let k = normalize_mac(&d.key).unwrap_or_else(|| d.key.trim().to_string());
             if !k.is_empty() && !d.target.trim().is_empty() {
                 device_rules.insert(k, d.target.trim().to_string());
             }
         }
+        // DNS can be shared by several clients and has no destination port.
+        // A non-direct source/port rule must remain reachable at TCP accept time.
+        let dynamic = |r: &CompiledRule| matches!(r.matcher,
+            CompiledMatcher::DstPort(..) | CompiledMatcher::SrcMac(_) | CompiledMatcher::SrcIpCidr(_));
+        let dynamic_mapping = device_rules.values().any(|t| !t.eq_ignore_ascii_case("DIRECT"))
+            || custom_rules.iter().any(|r| {
+                !r.target.eq_ignore_ascii_case("DIRECT") && (dynamic(r)
+                    || matches!(&r.matcher, CompiledMatcher::RuleSet(name)
+                        if providers.get(name).is_some_and(|p| p.classical.iter().any(dynamic))))
+            });
         let common_ports: HashSet<u16> = cfg.traffic.common_ports.iter().copied().collect();
         let wan_bypass_ports: HashSet<u16> = cfg.traffic.wan_bypass_ports.iter().copied().collect();
         let wan_bypass_ips: Vec<IpNet> = cfg
@@ -337,6 +348,7 @@ impl RuleEngine {
             extra_direct_exact,
             extra_direct_suffix,
             custom_rules,
+            dynamic_mapping,
             device_rules,
             lan_ac_mode: cfg.traffic.lan_ac_mode.clone(),
             common_ports,
@@ -549,7 +561,11 @@ impl RuleEngine {
     // rule-routed client caches. This also works on a cold start in Direct.
     pub fn needs_mapping(&self, domain: &str) -> bool {
         let mode = if self.mode == RunMode::Direct { RunMode::Rule } else { self.mode };
-        self.evaluate_mode(mode, domain, None, 443, None, None).is_proxy
+        if is_private_domain(domain) {
+            return false;
+        }
+        // Port zero skips port bypasses. Only a real flow can decide those.
+        self.dynamic_mapping || self.evaluate_mode(mode, domain, None, 0, None, None).is_proxy
     }
 
     pub fn should_fake_ip(&self, domain: &str) -> bool {
@@ -728,6 +744,33 @@ pub fn _unused_ip_imports(_: (Ipv4Addr, Ipv6Addr)) {}
 #[cfg(test)]
 mod overview_tests {
     use super::*;
+
+    #[test]
+    fn device_and_port_exceptions_can_override_a_direct_domain() {
+        let mut cfg = AppConfig::default();
+        cfg.enabled = true;
+        cfg.rules.preset = RulePreset::Custom;
+        cfg.devices.push(crate::config::DeviceRule {
+            key: "192.168.1.5".into(), target: "PROXY".into(), label: String::new(),
+        });
+        cfg.traffic.lan_ac_mode = "blacklist".into();
+        let rules = RuleEngine::compile(&cfg, HashMap::new());
+        let host = "example.org";
+        assert!(rules.should_fake_ip(host));
+        assert!(!rules.should_fake_ip("nas.lan"));
+        let device = Some("192.168.1.5".parse().unwrap());
+        assert!(rules.evaluate(host, None, 80, device, None).is_proxy);
+        assert!(!rules.evaluate(host, None, 80, None, None).is_proxy);
+        cfg.traffic.lan_ac_mode = "off".into();
+        assert!(!RuleEngine::compile(&cfg, HashMap::new()).should_fake_ip(host));
+        cfg.rules.custom_rules.push(CustomRule {
+            kind: "DST-PORT".into(), value: "8080".into(), target: "PROXY".into(), no_resolve: false,
+        });
+        let rules = RuleEngine::compile(&cfg, HashMap::new());
+        assert!(rules.should_fake_ip(host));
+        assert!(rules.evaluate(host, None, 8080, None, None).is_proxy);
+        assert!(!rules.evaluate(host, None, 443, device, None).is_proxy);
+    }
 
     #[test]
     fn direct_keeps_rule_mappings_but_changes_egress() {

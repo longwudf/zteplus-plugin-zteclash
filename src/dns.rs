@@ -162,6 +162,14 @@ pub struct DnsServerState {
     pub failures: AtomicU64,
 }
 
+// Most specific matching policy wins, independently of HashMap iteration order.
+fn nameserver<'a>(cfg: &'a DnsConfig, domain: &str) -> Option<&'a str> {
+    cfg.nameserver_policy.iter()
+        .filter(|(pattern, _)| match_wildcard(pattern, domain))
+        .max_by_key(|(p, _)| (p.as_str() == domain, p.trim_start_matches(['+', '*', '.']).len(), p.as_str()))
+        .map(|(_, server)| server.as_str())
+}
+
 impl DnsServerState {
     pub fn new(upstream_dns: SocketAddr, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) -> Self {
         Self {
@@ -178,6 +186,22 @@ impl DnsServerState {
     }
 
     pub fn update(&self, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) {
+        {
+            let old = self.policy.borrow();
+            let prev = &old.config;
+            let same_default = prev.custom_upstreams == dns_cfg.custom_upstreams;
+            if !same_default || prev.nameserver_policy != dns_cfg.nameserver_policy
+                || prev.fallback_upstreams != dns_cfg.fallback_upstreams || prev.hosts != dns_cfg.hosts
+            {
+                self.cache.lock().unwrap().retain(|(domain, _), _| {
+                    let server = nameserver(&dns_cfg, domain);
+                    prev.fallback_upstreams == dns_cfg.fallback_upstreams
+                        && prev.hosts.get(domain) == dns_cfg.hosts.get(domain)
+                        && (server.is_some() || same_default)
+                        && nameserver(prev, domain) == server
+                });
+            }
+        }
         self.policy.send_replace(Arc::new(DnsPolicy { config: dns_cfg, rules }));
     }
 
@@ -320,25 +344,7 @@ impl DnsServerState {
             }
         }
 
-        // 4. Select upstream (nameserver-policy -> custom_upstreams -> ZTEPlus RPKG_UPSTREAM_DNS)
-        let policy_upstream = dns_cfg
-            .nameserver_policy
-            .iter()
-            .find(|(pat, _)| match_wildcard(pat, &domain))
-            .map(|(_, u)| u.clone());
-
-        let resp = if let Some(u) = policy_upstream {
-            self.forward_spec(&u, req).await
-        } else if let Some(u) = dns_cfg.custom_upstreams.first() {
-            match self.forward_spec(u, req).await {
-                Ok(r) => Ok(r),
-                Err(_) => self.forward_udp_tcp(self.upstream_dns, req).await,
-            }
-        } else {
-            self.forward_udp_tcp(self.upstream_dns, req).await
-        };
-
-        match resp {
+        match self.query_upstreams(dns_cfg, &domain, req).await {
             Ok(ans) => {
                 // Keep original TTLs internally. The shortened client TTL must
                 // never extend a zero/short upstream TTL or cause a DNS storm.
@@ -377,6 +383,37 @@ impl DnsServerState {
         }
     }
 
+    pub async fn diagnose(&self, domain: &str) -> io::Result<Vec<IpAddr>> {
+        let cfg = self.policy.borrow().config.clone();
+        let req = crate::netutil::dns_question(domain, 1)?;
+        let ans = self.query_upstreams(&cfg, domain, &req).await?;
+        crate::netutil::dns_answer_ips(&req, &ans)
+    }
+
+    async fn query_upstreams(&self, cfg: &DnsConfig, domain: &str, req: &[u8]) -> io::Result<Vec<u8>> {
+        let policy = nameserver(cfg, domain);
+        // A domain policy never silently falls through to the host resolver.
+        let host = self.upstream_dns.to_string();
+        let host_first = cfg.custom_upstreams.is_empty() && policy.is_none();
+        let primary = cfg.custom_upstreams.iter().map(String::as_str).filter(|_| policy.is_none());
+        let fallback = cfg.fallback_upstreams.iter().map(String::as_str);
+        let servers = policy.into_iter().chain(host_first.then_some(host.as_str()))
+            .chain(primary).chain(fallback)
+            .chain((policy.is_none() && !host_first).then_some(host.as_str()));
+        let mut last = io::Error::other("no DNS upstream");
+        for spec in servers {
+            let response = tokio::time::timeout(Duration::from_secs(5), self.forward_spec(spec, req)).await;
+            last = match response {
+                Ok(Ok(ans)) if ans.len() >= 12 && ans.get(..2) == req.get(..2)
+                    && ans[2] & 0x80 != 0 && matches!(ans[3] & 15, 0 | 3) => return Ok(ans),
+                Ok(Ok(_)) => io::Error::other("DNS 上游返回错误或无效响应"),
+                Ok(Err(e)) => e,
+                Err(_) => io::Error::new(io::ErrorKind::TimedOut, "DNS 上游超时"),
+            };
+        }
+        Err(last)
+    }
+
     async fn forward_spec(&self, spec: &str, req: &[u8]) -> io::Result<Vec<u8>> {
         let s = spec.trim();
         if s.starts_with("https://") {
@@ -398,7 +435,11 @@ impl DnsServerState {
                 53,
             )
         };
-        self.forward_udp_tcp(sa, req).await
+        if s.starts_with("tcp://") {
+            forward_tcp_dns(sa, req).await
+        } else {
+            self.forward_udp_tcp(sa, req).await
+        }
     }
 
     async fn forward_doh(&self, url_str: &str, req: &[u8]) -> io::Result<Vec<u8>> {
@@ -448,9 +489,10 @@ impl DnsServerState {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
         let sock = UdpSocket::bind(bind).await?;
-        sock.send_to(req, server).await?;
+        sock.connect(server).await?;
+        sock.send(req).await?;
         let mut buf = vec![0u8; 4096];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf))
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns udp timeout"))??;
         buf.truncate(n);
@@ -817,5 +859,119 @@ mod tests {
             assert_eq!(adjust_reply_ttls(&mut packet, age, cap), Some(ttl));
             assert_eq!(packet, build_aaaa_resp(q, ip, expected));
         }
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    const Q: &[u8] =
+        b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    async fn server(n: u8) -> SocketAddr {
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = u.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = [0; 512];
+            let (_, peer) = u.recv_from(&mut b).await.unwrap();
+            u.send_to(
+                &build_a_resp(&b[..Q.len()], Ipv4Addr::new(192, 0, 2, n), 120),
+                peer,
+            )
+            .await
+            .unwrap();
+        });
+        addr
+    }
+    #[tokio::test]
+    async fn changing_upstreams_invalidates_cached_answers() {
+        let mut c = AppConfig::default();
+        c.dns.fake_ip = false;
+        let a = server(1).await;
+        let b = server(2).await;
+        let rules = Arc::new(RuleEngine::compile(&c, HashMap::new()));
+        c.dns.custom_upstreams = vec![a.to_string()];
+        let d = DnsServerState::new(a, c.dns.clone(), rules.clone());
+        assert_eq!(d.handle_query(Q).await.unwrap().last(), Some(&1));
+        c.dns.custom_upstreams = vec![b.to_string()];
+        d.update(c.dns.clone(), rules);
+        assert_eq!(d.handle_query(Q).await.unwrap().last(), Some(&2));
+    }
+    #[tokio::test]
+    async fn explicit_tcp_never_sends_udp() {
+        let c = AppConfig::default();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).await.unwrap();
+        let d = DnsServerState::new(
+            addr,
+            c.dns.clone(),
+            Arc::new(RuleEngine::compile(&c, HashMap::new())),
+        );
+        let spec = format!("tcp://{addr}");
+        let mut buf = [0; 512];
+        let serve = async {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap();
+            let mut req = vec![0; usize::from(len)];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, Q);
+            let reply = build_a_resp(Q, Ipv4Addr::new(192, 0, 2, 3), 20);
+            stream.write_u16(reply.len() as u16).await.unwrap();
+            stream.write_all(&reply).await.unwrap();
+        };
+        tokio::select! {
+            _ = udp.recv_from(&mut buf) => panic!("tcp:// sent UDP"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("DNS timeout"),
+            (result, _) = async { tokio::join!(d.forward_spec(&spec, Q), serve) } =>
+                assert_eq!(result.unwrap().last(), Some(&3)),
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_follow_policy_and_fallback_and_keep_fake_mappings() {
+        let mut c = AppConfig::default();
+        c.dns.fake_ip = false;
+        let rules = Arc::new(RuleEngine::compile(&c, HashMap::new()));
+        let a = server(10).await;
+        c.dns.custom_upstreams = vec!["invalid".into(), a.to_string()];
+        let d = DnsServerState::new(server(90).await, c.dns.clone(), rules.clone());
+        assert_eq!(d.handle_query(Q).await.unwrap().last(), Some(&10));
+        let ip = d
+            .fake_pool
+            .lock()
+            .unwrap()
+            .assign("play.google.com")
+            .unwrap();
+        c.dns
+            .nameserver_policy
+            .insert("+.com".into(), server(11).await.to_string());
+        c.dns
+            .nameserver_policy
+            .insert("example.com".into(), server(12).await.to_string());
+        d.update(c.dns.clone(), rules.clone());
+        assert_eq!(d.cache_len(), 0);
+        assert_eq!(
+            d.diagnose("example.com").await.unwrap()[0].to_string(),
+            "192.0.2.12"
+        );
+        c.dns
+            .nameserver_policy
+            .insert("example.com".into(), "bad".into());
+        c.dns.fallback_upstreams = vec![server(13).await.to_string()];
+        d.update(c.dns.clone(), rules.clone());
+        assert_eq!(d.handle_query(Q).await.unwrap().last(), Some(&13));
+        c.dns.nameserver_policy.clear();
+        c.dns.custom_upstreams = vec!["bad".into()];
+        c.dns.fallback_upstreams = vec![server(14).await.to_string()];
+        d.update(c.dns, rules);
+        assert_eq!(
+            d.diagnose("example.com").await.unwrap()[0].to_string(),
+            "192.0.2.14"
+        );
+        assert_eq!(
+            d.fake_pool.lock().unwrap().assign("play.google.com"),
+            Some(ip)
+        );
     }
 }

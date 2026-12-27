@@ -184,6 +184,7 @@ impl Telemetry {
         &self,
         rules: &crate::rules::RuleEngine,
         proxies: &crate::groups::ProxyManager,
+        previous: Option<&crate::groups::ProxyManager>,
         mixed: &crate::config::MixedConfig,
     ) -> usize {
         let mut count = 0;
@@ -192,7 +193,9 @@ impl Telemetry {
                 continue;
             }
             let (outbound, chain, rule) = flow.route.resolve(rules, proxies, mixed, Some(&flow.chain));
-            if outbound.name() == flow.node {
+            if outbound.name() == flow.node
+                && previous.is_none_or(|old| proxies.same_endpoint(old, &flow.node))
+            {
                 // A different rule or group can still reach the same real exit.
                 flow.chain = chain;
                 flow.rule = rule;

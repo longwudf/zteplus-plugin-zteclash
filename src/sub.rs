@@ -42,10 +42,11 @@ pub async fn expand_proxy_providers(
     github_proxy: &str,
     upstream_dns: SocketAddr,
     via_proxy: Option<&dyn Outbound>,
-) {
+) -> usize {
     if bundle.proxy_providers.is_empty() {
-        return;
+        return 0;
     }
+    let mut failed = bundle.proxy_providers.len().saturating_sub(16);
     let specs = bundle.proxy_providers.clone();
     let mut seen_names: HashSet<String> = bundle.nodes.iter().map(|n| n.name.clone()).collect();
     let mut provider_nodes: HashMap<String, Vec<String>> = HashMap::new();
@@ -53,9 +54,11 @@ pub async fn expand_proxy_providers(
     for spec in specs.into_iter().take(16) {
         let eff_url = apply_github_proxy(&spec.url, github_proxy);
         let Ok((raw, _)) = fetch_https(&eff_url, opts, upstream_dns, via_proxy).await else {
+            failed += 1;
             continue;
         };
         let Ok(sub_bundle) = parse_subscription_content(&raw) else {
+            failed += 1;
             continue;
         };
         let (filtered, _) = filter_nodes_by_regex(
@@ -112,6 +115,7 @@ pub async fn expand_proxy_providers(
             }
         }
     }
+    failed
 }
 
 pub fn apply_github_proxy(url: &str, proxy_prefix: &str) -> String {
@@ -129,6 +133,11 @@ pub fn apply_github_proxy(url: &str, proxy_prefix: &str) -> String {
     format!("{base}/{url}")
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub static TEST_RESPONSES: HashMap<String, Vec<u8>>;
+}
+
 /// Fetch HTTPS URL (direct or via outbound proxy) with safe redirect policy & Subscription-Userinfo parsing.
 pub async fn fetch_https(
     url_str: &str,
@@ -136,6 +145,11 @@ pub async fn fetch_https(
     upstream_dns: SocketAddr,
     via_proxy: Option<&dyn Outbound>,
 ) -> Result<(Vec<u8>, SubscriptionUsage), String> {
+    #[cfg(test)]
+    if let Ok(data) = TEST_RESPONSES.try_with(|responses| responses.get(url_str).cloned()) {
+        return data.map(|bytes| (bytes, SubscriptionUsage::default()))
+            .ok_or_else(|| "无对应的模拟订阅".into());
+    }
     let mut current_url = url_str.trim().to_string();
     let initial = url::Url::parse(&current_url).map_err(|_| "订阅 URL 格式无效".to_string())?;
     if initial.scheme() != "https" || initial.host_str().is_none() || current_url.len() > 4096 {
