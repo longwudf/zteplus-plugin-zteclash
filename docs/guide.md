@@ -58,7 +58,7 @@
 .\scripts\pack.ps1
 ```
 
-产物位于 `dist/zteclash-1.0.4-arm64.rpkg`、`dist/zteclash.pub` 与 `dist/SHA256SUMS.txt`。
+产物位于 `dist/zteclash-1.0.5-arm64.rpkg`、`dist/zteclash.pub` 与 `dist/SHA256SUMS.txt`。
 
 ## 首页分流选择
 
