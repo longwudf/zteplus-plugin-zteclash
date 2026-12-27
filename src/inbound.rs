@@ -2,7 +2,9 @@ use crate::config::MixedConfig;
 use crate::geosite::is_telegram_ip;
 use crate::netutil::{get_original_dst, is_public_ip, sniff_client_hello, PrefixedStream, TargetAddr};
 use crate::state::AppState;
-use crate::transport::BoxStream;
+use crate::groups::ProxyManager;
+use crate::rules::RuleEngine;
+use crate::outbound::Outbound;
 use base64::Engine;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -33,12 +35,21 @@ pub async fn run_redirect_server(listener: TcpListener, state: Arc<AppState>, mu
 }
 
 async fn handle_redirect_conn(
-    mut client: TcpStream,
+    client: TcpStream,
     peer: SocketAddr,
     state: Arc<AppState>,
 ) -> io::Result<()> {
     let _ = client.set_nodelay(true);
     let orig = get_original_dst(&client)?;
+    redirect_to(client, peer, orig, state).await
+}
+
+async fn redirect_to(
+    mut client: TcpStream,
+    peer: SocketAddr,
+    orig: SocketAddr,
+    state: Arc<AppState>,
+) -> io::Result<()> {
     if orig.port() == 0 {
         return Ok(());
     }
@@ -105,69 +116,25 @@ async fn handle_redirect_conn(
         }
     }
 
-    let enabled = state.config.read().unwrap().enabled;
-    let rules = state.rules.read().unwrap().clone();
-    let proxies = state.proxies.read().unwrap().clone();
-
-    let (outbound, rule_desc, display_host) = if !enabled {
+    if !state.rules.read().unwrap().enabled {
         if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
             return Ok(());
         }
         domain = mapped_domain;
-        let (ob, _) = proxies.resolve("DIRECT", "");
-        let host = if domain.is_empty() { orig.ip().to_string() } else { domain.clone() };
-        (ob, "已暂停直连".to_string(), host)
-    } else {
-        let decision = rules.evaluate(
-            &domain,
-            if fake_ip_pin.is_some() { None } else { Some(orig.ip()) },
-            orig.port(),
-            Some(peer.ip()),
-            client_mac.as_deref(),
-        );
-        let (ob, chain) = proxies.resolve(&decision.target, &domain);
-        let host = if domain.is_empty() {
-            orig.ip().to_string()
-        } else {
-            domain.clone()
-        };
-        let rdesc = if chain.len() > 1 {
-            format!("{} → {}", decision.rule, chain.join(" → "))
-        } else {
-            decision.rule
-        };
-        (ob, rdesc, host)
-    };
-
-    let target = if !domain.is_empty() {
-        TargetAddr::Domain(domain, orig.port())
-    } else {
+    }
+    let target = if domain.is_empty() {
         TargetAddr::Ip(orig)
+    } else {
+        TargetAddr::Domain(domain, orig.port())
     };
-
-    let remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
-        Ok(Ok(s)) => s,
-        _ => {
-            state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
+    let route = FlowRoute {
+        target,
+        original_ip: fake_ip_pin.is_none().then_some(orig.ip()),
+        client: peer.ip(),
+        mac: client_mac,
+        transparent: true,
     };
-
-    let client_stream = PrefixedStream::new(client, prefix);
-    relay_bidirectional(
-        client_stream,
-        remote,
-        state,
-        client_ip,
-        display_host,
-        orig.port(),
-        outbound.name().to_string(),
-        rule_desc,
-        via_tag.to_string(),
-        outbound.kind() == "direct",
-    )
-    .await;
-    Ok(())
+    forward_tcp(PrefixedStream::new(client, prefix), state, route, Protocol::Redirect(via_tag)).await
 }
 
 /// Mixed LAN Proxy Server (SOCKS5 + HTTP / HTTPS CONNECT on single port, e.g. 7890).
@@ -321,30 +288,8 @@ async fn handle_socks5(
         }
     }
 
-    let (outbound, rule_desc) = resolve_mixed_outbound(&state, &cfg, &target, peer.ip());
-    let remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
-        Ok(Ok(s)) => s,
-        _ => {
-            state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-            return Ok(());
-        }
-    };
-    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    relay_bidirectional(
-        client,
-        remote,
-        state,
-        peer.ip().to_string(),
-        target.host_string(),
-        target.port(),
-        outbound.name().to_string(),
-        rule_desc,
-        "SOCKS5 代理".into(),
-        outbound.kind() == "direct",
-    )
-    .await;
-    Ok(())
+    let route = FlowRoute::mixed(&state, target, peer.ip());
+    forward_tcp(client, state, route, Protocol::Socks).await
 }
 
 async fn handle_http_proxy(
@@ -414,45 +359,13 @@ async fn handle_http_proxy(
                 return Ok(());
             }
         }
-        let (outbound, rule_desc) = resolve_mixed_outbound(&state, &cfg, &target, peer.ip());
-        let remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                return Ok(());
-            }
-        };
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        let leftover = raw[hdr_end..].to_vec();
-        relay_bidirectional(
-            PrefixedStream::new(client, leftover),
-            remote,
-            state,
-            peer.ip().to_string(),
-            target.host_string(),
-            target.port(),
-            outbound.name().to_string(),
-            rule_desc,
-            "HTTP CONNECT".into(),
-            outbound.kind() == "direct",
-        )
-        .await;
+        let route = FlowRoute::mixed(&state, target, peer.ip());
+        let client = PrefixedStream::new(client, raw[hdr_end..].to_vec());
+        forward_tcp(client, state, route, Protocol::Connect).await?;
     } else if let Ok(u) = url::Url::parse(uri) {
         let host = u.host_str().unwrap_or("").to_string();
         let port = u.port().unwrap_or(80);
-        let target = TargetAddr::Domain(host.clone(), port);
-        let (outbound, rule_desc) = resolve_mixed_outbound(&state, &cfg, &target, peer.ip());
-        let mut remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
-            Ok(Ok(s)) => s,
-            _ => {
-                state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
-                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                return Ok(());
-            }
-        };
+        let target = TargetAddr::Domain(host, port);
         // Rewrite request line to origin form and strip Proxy-* headers
         let path_q = if let Some(q) = u.query() {
             format!("{}?{q}", u.path())
@@ -470,104 +383,140 @@ async fn handle_http_proxy(
             }
         }
         rewritten.push_str("\r\n");
-        let _ = remote.write_all(rewritten.as_bytes()).await;
-        if hdr_end < raw.len() {
-            let _ = remote.write_all(&raw[hdr_end..]).await;
-        }
-        relay_bidirectional(
-            client,
-            remote,
-            state,
-            peer.ip().to_string(),
-            host,
-            port,
-            outbound.name().to_string(),
-            rule_desc,
-            "HTTP 代理".into(),
-            outbound.kind() == "direct",
-        )
-        .await;
+        let mut request = rewritten.into_bytes();
+        request.extend_from_slice(&raw[hdr_end..]);
+        let route = FlowRoute::mixed(&state, target, peer.ip());
+        forward_tcp(client, state, route, Protocol::Http(request)).await?;
     }
     Ok(())
 }
 
-fn resolve_mixed_outbound(
-    state: &Arc<AppState>,
-    cfg: &MixedConfig,
-    target: &TargetAddr,
-    client_ip: IpAddr,
-) -> (Arc<dyn crate::outbound::Outbound>, String) {
-    let proxies = state.proxies.read().unwrap().clone();
-    if cfg.use_rules {
-        let rules = state.rules.read().unwrap().clone();
-        let mac = state.arp.lookup_mac(&client_ip.to_string());
-        let domain = match target {
+// Keep the actual rule inputs. A display hostname cannot distinguish an
+// IP-only connection, a sniffed IP destination and a mapped Fake-IP.
+#[cfg_attr(test, derive(Clone))]
+pub struct FlowRoute {
+    pub target: TargetAddr,
+    original_ip: Option<IpAddr>,
+    pub client: IpAddr,
+    mac: Option<String>,
+    transparent: bool,
+}
+
+impl FlowRoute {
+    fn mixed(state: &AppState, target: TargetAddr, client: IpAddr) -> Self {
+        Self {
+            original_ip: target.ip(),
+            target,
+            client,
+            mac: state.arp.lookup_mac(&client.to_string()),
+            transparent: false,
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        rules: &RuleEngine,
+        proxies: &ProxyManager,
+        mixed: &MixedConfig,
+        previous: Option<&[String]>,
+    ) -> (Arc<dyn Outbound>, Vec<String>, String) {
+        let domain = match &self.target {
             TargetAddr::Domain(h, _) => h.as_str(),
             TargetAddr::Ip(_) => "",
         };
-        let dec = rules.evaluate(domain, target.ip(), target.port(), Some(client_ip), mac.as_deref());
-        let (ob, chain) = proxies.resolve(&dec.target, domain);
-        let desc = if chain.len() > 1 {
-            format!("{} → {}", dec.rule, chain.join(" → "))
+        let fixed_exit = !self.transparent && !mixed.use_rules;
+        let (target, rule) = if self.transparent && !rules.enabled {
+            ("DIRECT".to_string(), "已暂停直连".to_string())
+        } else if fixed_exit {
+            let name = if mixed.exit_target.is_empty() { &rules.default_group } else { &mixed.exit_target };
+            (name.clone(), "固定出口".to_string())
         } else {
-            dec.rule
+            let d = rules.evaluate(domain, self.original_ip, self.target.port(), Some(self.client), self.mac.as_deref());
+            (d.target, d.rule)
         };
-        (ob, desc)
-    } else {
-        let target_name = if cfg.exit_target.is_empty() {
-            state.config.read().unwrap().default_group.clone()
+        let ip_hint = (fixed_exit && domain.is_empty()).then(|| self.target.host_string());
+        let hint = ip_hint.as_deref().unwrap_or(domain);
+        let (outbound, chain) = proxies.resolve_route(&target, hint, previous);
+        let desc = if chain.len() > 1 || fixed_exit {
+            format!("{} → {}", rule, chain.join(" → "))
         } else {
-            cfg.exit_target.clone()
+            rule
         };
-        let (ob, chain) = proxies.resolve(&target_name, &target.host_string());
-        (ob, format!("固定出口 → {}", chain.join(" → ")))
+        (outbound, chain, desc)
     }
 }
 
-async fn relay_bidirectional<C>(
-    client: C,
-    remote: BoxStream,
+enum Protocol {
+    Redirect(&'static str),
+    Socks,
+    Connect,
+    Http(Vec<u8>),
+}
+
+async fn forward_tcp<C>(
+    mut client: C,
     state: Arc<AppState>,
-    client_ip: String,
-    host: String,
-    port: u16,
-    node: String,
-    rule: String,
-    via: String,
-    is_direct: bool,
-) where
-    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    route: FlowRoute,
+    protocol: Protocol,
+) -> io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let (flow_id, up_c, down_c, mut close_rx) =
-        state
-            .telemetry
-            .register_flow(client_ip, host, port, node, rule, via);
-
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut rr, mut rw) = tokio::io::split(remote);
-
-    let up_total = if is_direct {
-        None
-    } else {
-        Some(state.clone())
+    let via = match protocol {
+        Protocol::Redirect(tag) => tag,
+        Protocol::Socks => "SOCKS5 代理",
+        Protocol::Connect => "HTTP CONNECT",
+        Protocol::Http(_) => "HTTP 代理",
     };
-    let down_total = if is_direct {
-        None
-    } else {
-        Some(state.clone())
+    // Resolve and subscribe synchronously on the single-threaded runtime.
+    // A change during a slow dial must cancel that dial as well as live relays.
+    let (outbound, chain, rule) = route.resolve(
+        &state.rules.read().unwrap(),
+        &state.proxies.read().unwrap(),
+        &state.config.read().unwrap().mixed,
+        None,
+    );
+    let target = route.target.clone();
+    state.proxies.read().unwrap().note_use(&chain);
+    let (id, up, down, mut close) = state.telemetry.register_flow(
+        route, chain, outbound.name().to_string(), rule, via.to_string(),
+    );
+    let transfer = async {
+        let mut remote = match tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                state.telemetry.failed.fetch_add(1, Ordering::Relaxed);
+                let error: &[u8] = match protocol {
+                    Protocol::Redirect(_) => return Ok(()),
+                    Protocol::Socks => &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0],
+                    _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+                };
+                return client.write_all(error).await;
+            }
+        };
+        match protocol {
+            Protocol::Redirect(_) => {}
+            Protocol::Socks => client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?,
+            Protocol::Connect => client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
+            Protocol::Http(request) => remote.write_all(&request).await?,
+        }
+        state.telemetry.mark_connected(id);
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let (mut rr, mut rw) = tokio::io::split(remote);
+        let total = (outbound.kind() != "direct").then(|| state.clone());
+        let _ = tokio::join!(
+            copy_counted(&mut cr, &mut rw, up, total.clone(), true),
+            copy_counted(&mut rr, &mut cw, down, total, false),
+        );
+        Ok(())
     };
-
-    let c2r = copy_counted(&mut cr, &mut rw, up_c, up_total, true);
-    let r2c = copy_counted(&mut rr, &mut cw, down_c, down_total, false);
-
-    tokio::select! {
-        _ = async {
-            let _ = tokio::join!(c2r, r2c);
-        } => {}
-        _ = &mut close_rx => {}
-    }
-
-    state.telemetry.finish_flow(flow_id);
+    let result = tokio::select! {
+        biased;
+        _ = &mut close => Ok(()),
+        result = transfer => result,
+    };
+    state.telemetry.finish_flow(id);
+    result
 }
 
 async fn copy_counted<R, W>(

@@ -86,7 +86,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>, health: &
             "/api/config/export.yaml" => {
                 let yaml = export_clash_yaml(&state);
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Disposition: attachment; filename=\"openclash-config.yaml\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Disposition: attachment; filename=\"zteclash-config.yaml\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                     yaml.len()
                 );
                 stream.write_all(hdr.as_bytes()).await?;
@@ -364,6 +364,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             }
             let _ = cfg.save_to(&state.config_path);
             *state.config.write().unwrap() = cfg;
+            state.recheck_routes();
             state.serial.fetch_add(1, Ordering::Relaxed);
             state.telemetry.log(
                 "切换",
@@ -380,11 +381,9 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("参数无效");
             };
-            let test_url = state.config.read().unwrap().test_url.clone();
-            let pm = state.proxies.read().unwrap().clone();
-            match pm.health_check_group(&input.group, &test_url).await {
+            match state.check_group(&input.group).await {
                 Ok(results) => {
-                    let snaps = pm.snapshots();
+                    let snaps = state.proxies.read().unwrap().snapshots();
                     let selected = snaps
                         .into_iter()
                         .find(|g| g.name == input.group)
@@ -399,6 +398,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             #[derive(Deserialize)]
             struct In {
                 groups: Vec<ProxyGroupConfig>,
+                default_group: Option<String>,
             }
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("策略组格式无效");
@@ -407,6 +407,30 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 return err_resp("需要 1 至 64 个策略组");
             }
             let mut cfg = state.config.read().unwrap().clone();
+            let mut names = std::collections::HashSet::new();
+            for group in &input.groups {
+                if group.name.trim().is_empty() || !names.insert(group.name.as_str()) {
+                    return err_resp("策略组名称不能为空或重复");
+                }
+                if group.filter.iter().chain(group.exclude_filter.iter()).any(|p| regex_lite::Regex::new(p).is_err()) {
+                    return err_resp("节点筛选正则无效");
+                }
+                if let Some(id) = &group.source_id {
+                    if !cfg.sources.iter().any(|s| s.id == *id)
+                        && !cfg.groups.iter().any(|g| g.name == group.name && g.source_id.as_ref() == Some(id)) {
+                        return err_resp("订阅来源不存在");
+                    }
+                }
+            }
+            if let Some(default) = input.default_group {
+                if !names.contains(default.as_str()) {
+                    return err_resp("默认策略组不存在");
+                }
+                cfg.default_group = default;
+            } else if !names.contains(cfg.default_group.as_str())
+                && cfg.groups.iter().any(|g| g.name == cfg.default_group) {
+                return err_resp("请先将其他策略组设为默认，再删除此组");
+            }
             cfg.groups = input.groups;
             match state.apply_config(cfg, true) {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
@@ -433,7 +457,9 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 };
                 let found = {
                     let cfg = state.config.read().unwrap();
-                    cfg.find_node(&input.name)
+                    let pm = state.proxies.read().unwrap();
+                    cfg.sources.iter().find_map(|s| s.nodes.iter()
+                        .find(|n| pm.node_key(&s.id, &n.name) == input.name).map(|n| (s, n)))
                         .map(|(s, n)| (s.options.family.clone(), n.clone()))
                 };
                 let Some((fam, node)) = found else {
@@ -731,6 +757,8 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 include_filter: String,
                 #[serde(default)]
                 exclude_filter: String,
+                #[serde(default)]
+                create_auto_group: bool,
             }
             fn default_true() -> bool {
                 true
@@ -765,6 +793,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            let src_id_for_auto = src_id.clone();
             cfg.sources.push(SubscriptionSource {
                 id: src_id,
                 title: draft.title.clone(),
@@ -786,6 +815,41 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 if let Some(first) = cfg.groups.first() {
                     cfg.default_group = first.name.clone();
                 }
+            }
+            if input.create_auto_group
+                && !cfg
+                    .groups
+                    .iter()
+                    .any(|g| g.kind == crate::config::GroupKind::UrlTest)
+            {
+                let auto_name = "⚡ 自动选优".to_string();
+                let auto_group = ProxyGroupConfig {
+                    name: auto_name.clone(),
+                    kind: crate::config::GroupKind::UrlTest,
+                    proxies: Vec::new(),
+                    include_all: false,
+                    source_id: Some(src_id_for_auto),
+                    filter: None,
+                    exclude_filter: None,
+                    url: cfg.test_url.clone(),
+                    interval: 300,
+                    tolerance: 50,
+                    lazy: false,
+                    strategy: Default::default(),
+                    selected: None,
+                };
+                if let Some(first_sel) = cfg
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.kind == crate::config::GroupKind::Select)
+                {
+                    if !first_sel.proxies.iter().any(|p| p == &auto_name) {
+                        first_sel.proxies.insert(0, auto_name.clone());
+                    }
+                    first_sel.selected = Some(auto_name.clone());
+                }
+                let insert_pos = usize::from(!cfg.groups.is_empty());
+                cfg.groups.insert(insert_pos, auto_group);
             }
             if input.import_rules && !draft.bundle.rules.is_empty() {
                 cfg.rules.custom_rules = draft.bundle.rules;
@@ -820,10 +884,24 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 allow_skip_verify: Option<bool>,
                 title: Option<String>,
                 interval_hours: Option<u32>,
+                include_filter: Option<String>,
+                exclude_filter: Option<String>,
+                user_agent: Option<String>,
+                custom_headers: Option<Vec<String>>,
             }
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("参数无效");
             };
+            if let Some(ref p) = input.include_filter {
+                if !p.trim().is_empty() && regex_lite::Regex::new(p.trim()).is_err() {
+                    return err_resp("筛选节点正则无效");
+                }
+            }
+            if let Some(ref p) = input.exclude_filter {
+                if !p.trim().is_empty() && regex_lite::Regex::new(p.trim()).is_err() {
+                    return err_resp("排除节点正则无效");
+                }
+            }
             let mut cfg = state.config.read().unwrap().clone();
             let Some(src) = cfg.sources.iter_mut().find(|s| s.id == input.id) else {
                 return err_resp("找不到订阅来源");
@@ -840,12 +918,29 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     src.title = clean;
                 }
             }
+            if let Some(inc) = input.include_filter {
+                src.include_filter = inc.trim().to_string();
+            }
+            if let Some(exc) = input.exclude_filter {
+                src.exclude_filter = exc.trim().to_string();
+            }
+            if let Some(ua) = input.user_agent {
+                src.options.user_agent = ua.trim().to_string();
+            }
+            if let Some(hdrs) = input.custom_headers {
+                src.options.custom_headers = hdrs
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .take(16)
+                    .collect();
+            }
             match state.apply_config(cfg, true) {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
                 Err(e) => err_resp(e),
             }
         }
-        // ---- OpenClash Quick Settings / Config Manage / Website Access Check ----
+        // ---- Quick Settings / Config Manage / Website Access Check ----
         ("POST", "/api/quick") => {
             #[derive(Deserialize)]
             struct In {
@@ -1341,7 +1436,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
 
         // ---- Clash / Mihomo External Controller Compatible API ----
         ("GET", "/version") => ok_resp(serde_json::json!({
-            "version": "ZTEClash 1.0.2",
+            "version": "ZTEClash 1.0.3",
             "meta": true,
             "premium": true,
         })),
@@ -1401,6 +1496,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     if let Err(e) = state.proxies.read().unwrap().select_in_group(&gname, member) {
                         return err_resp(e);
                     }
+                    state.recheck_routes();
                     return (204, serde_json::json!({}));
                 }
             }
@@ -1434,8 +1530,15 @@ fn overview_response(state: &Arc<AppState>) -> (u16, serde_json::Value) {
     let cfg = state.config.read().unwrap();
     let pm = state.proxies.read().unwrap();
     let (exit, chain) = pm.resolve(cfg.active_target(), "");
+    let selections: Vec<_> = pm.groups.values().map(|g| serde_json::json!({
+        "name": g.config.name,
+        "now": g.current.read().unwrap().clone(),
+        "healthy": g.healthy.load(Ordering::Relaxed),
+        "last_check": *g.last_check.read().unwrap(),
+    })).collect();
     ok_resp(serde_json::json!({
         "ok": true,
+        "selections": selections,
         "serial": state.serial.load(Ordering::Relaxed),
         "mode": cfg.mode,
         "enabled": cfg.enabled,
@@ -1475,6 +1578,8 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
                 "allow_skip_verify": s.allow_skip_verify,
                 "include_filter": s.include_filter,
                 "exclude_filter": s.exclude_filter,
+                "user_agent": s.options.user_agent,
+                "custom_headers": s.options.custom_headers,
             })
         })
         .collect();
@@ -1485,9 +1590,12 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .flat_map(|s| {
             let cfg_ref = &cfg;
             let lats_ref = &lats;
+            let manager = &pm;
             s.nodes.iter().map(move |n| {
+                let key = manager.node_key(&s.id, &n.name);
                 serde_json::json!({
-                    "name": n.name,
+                    "name": key,
+                    "original_name": n.name,
                     "type": n.kind,
                     "server": n.server,
                     "port": n.port,
@@ -1501,15 +1609,15 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
                     "skip_verify_requested": n.skip_cert_verify_requested,
                     "ports": n.ports,
                     "dialer_proxy": n.dialer_proxy,
-                    "favorite": cfg_ref.favorites.contains(&n.name),
-                    "latency": lats_ref.get(&n.name).copied(),
+                    "favorite": cfg_ref.favorites.iter().any(|v| v == key),
+                    "latency": lats_ref.get(key).copied(),
                 })
             })
         })
         .collect();
 
     ok_resp(serde_json::json!({
-        "version": "1.0.2",
+        "version": "1.0.3",
         "engine": "ZTEClash Pure Rust (Zero-GC)",
         "enabled": cfg.enabled,
         "mode": cfg.mode,
@@ -1604,7 +1712,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     }
     let events = state.telemetry.get_events(0);
     let md = format!(
-        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.0.2 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
+        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.0.3 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 虚拟解析 {}, 真实解析 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
         state.profile_name,
         state.slot_capacity,
         cfg.mode.as_str(),
@@ -1631,7 +1739,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     serde_json::json!({
         "markdown": md,
         "json": {
-            "version": "1.0.2",
+            "version": "1.0.3",
             "profile": state.profile_name,
             "mode": cfg.mode.as_str(),
             "enabled": cfg.enabled,
@@ -1900,8 +2008,9 @@ fn yaml_esc(s: &str) -> String {
 
 fn export_clash_yaml(state: &Arc<AppState>) -> String {
     let cfg = state.config.read().unwrap().clone();
+    let pm = state.proxies.read().unwrap();
     let mut y = String::with_capacity(4096);
-    y.push_str("# Exported by ZTEClash (OpenClash Compatible)\n");
+    y.push_str("# Exported by ZTEClash\n");
     y.push_str(&format!("mixed-port: {}\n", cfg.mixed.port));
     y.push_str(&format!("allow-lan: {}\n", cfg.mixed.allow_lan));
     y.push_str(&format!("mode: {}\n", cfg.mode.as_str()));
@@ -1919,10 +2028,10 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
         }
     }
     y.push_str("proxies:\n");
-    for n in cfg.all_nodes() {
+    for (source, n) in cfg.sources.iter().flat_map(|s| s.nodes.iter().map(move |n| (&s.id, n))) {
         y.push_str(&format!(
             "  - {{name: {}, type: {}, server: {}, port: {}",
-            yaml_esc(&n.name),
+            yaml_esc(pm.node_key(source, &n.name)),
             yaml_esc(&n.kind),
             yaml_esc(&n.server),
             n.port
@@ -1963,14 +2072,26 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
             yaml_esc(&g.name),
             gtype
         ));
-        if !g.proxies.is_empty() {
+        // YAML exports inline proxies rather than subscription providers.
+        let runtime = &pm.groups[&g.name];
+        let members = if g.source_id.is_some() { &runtime.members } else { &g.proxies };
+        if members.is_empty() && g.source_id.is_some() {
+            y.push_str("    proxies: [REJECT]\n");
+        } else if !members.is_empty() {
             y.push_str("    proxies:\n");
-            for p in &g.proxies {
+            for p in members {
                 y.push_str(&format!("      - {}\n", yaml_esc(p)));
             }
         }
-        if g.include_all {
+        if g.include_all && g.source_id.is_none() {
             y.push_str("    include-all: true\n");
+            if let Some(p) = &g.filter { y.push_str(&format!("    filter: {}\n", yaml_esc(p))); }
+            if let Some(p) = &g.exclude_filter { y.push_str(&format!("    exclude-filter: {}\n", yaml_esc(p))); }
+        }
+        if matches!(g.kind, crate::config::GroupKind::UrlTest | crate::config::GroupKind::Fallback) {
+            let url = if g.url.is_empty() { &cfg.test_url } else { &g.url };
+            y.push_str(&format!("    url: {}\n    interval: {}\n    tolerance: {}\n    lazy: {}\n",
+                yaml_esc(url), runtime.interval, runtime.tolerance, g.lazy));
         }
     }
     y.push_str("rules:\n");

@@ -135,7 +135,9 @@ html, body {
   position: relative; display: inline-block; flex-direction: initial;
   width: 44px; height: 24px; flex: none; gap: 0;
 }
-.oc label.plugin-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.oc label.plugin-switch input {
+  opacity: 0; position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1;
+}
 .plugin-slider {
   position: absolute; cursor: pointer; inset: 0;
   background: var(--switch-off); border-radius: 99px; transition: 0.2s;
@@ -195,6 +197,10 @@ html, body {
 /* Quick Action 4-button row (1:1 status.htm) */
 .quick-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .quick-grid .oc-btn { width: 100%; height: 29px; padding: 0 6px; font-size: 12px; }
+.quick-sw-grid > div {
+  padding: 5px 8px; border-radius: var(--radius-sm);
+  background: var(--bg-white); border: 1px solid var(--border-light);
+}
 
 .preset-card { container-type: inline-size; }
 #areaHint { line-height: 1.5; }
@@ -303,6 +309,12 @@ html, body {
 .grp-card { background: var(--bg-white); border: 1px solid var(--border-light); border-radius: var(--radius-lg); overflow: hidden; }
 .grp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 13px; cursor: pointer; user-select: none; }
 .grp-head:hover { background: var(--bg-light); }
+.grp-head { flex-wrap: wrap; overflow-wrap: anywhere; }
+.grp-status { padding: 0 13px 10px; display: block; overflow-wrap: anywhere; }
+#geChoices { max-height: 214px; overflow: auto; gap: 5px; }
+#geChoices label.check { white-space: normal; overflow-wrap: anywhere; padding: 6px; background: var(--bg-light); border-radius: 6px; }
+#geSearch { width: 52%; }
+#groupEditor .field { min-width: 0; }
 .grp-body { padding: 4px 12px 12px; border-top: 1px solid var(--border-light); }
 .node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; margin-top: 8px; }
 .node-grid.list-mode { grid-template-columns: 1fr; }

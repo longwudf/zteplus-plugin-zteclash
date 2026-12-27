@@ -1,11 +1,11 @@
 [package]
 name = "zteclash"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["longwudf <https://github.com/longwudf>"]
 license = "MIT"
 repository = "https://github.com/longwudf/zteplus-plugin-zteclash"
-description = "ZTEClash — Pure Rust zero-GC OpenClash-compatible proxy & rule engine for ZTEPlus routers"
+description = "ZTEClash — Pure Rust zero-GC ultra-light transparent proxy and smart routing engine for ZTEPlus routers"
 
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }

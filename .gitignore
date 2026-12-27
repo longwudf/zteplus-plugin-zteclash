@@ -1,9 +1,13 @@
 /target
 /dist
+/data
 *.key
 *.seed
 *.rpkg
 *.exe
-/data
+*.log
+*.tmp
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/

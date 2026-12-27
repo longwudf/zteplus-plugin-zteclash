@@ -253,6 +253,9 @@ pub struct ProxyGroupConfig {
     pub proxies: Vec<String>,
     #[serde(default)]
     pub include_all: bool,
+    /// When present, track only this subscription (including future refreshes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
     #[serde(default)]
     pub filter: Option<String>,
     #[serde(default)]
@@ -641,17 +644,6 @@ impl AppConfig {
             }
         }
         out
-    }
-
-    pub fn find_node(&self, name: &str) -> Option<(&SubscriptionSource, &Node)> {
-        for src in &self.sources {
-            for n in &src.nodes {
-                if n.name == name {
-                    return Some((src, n));
-                }
-            }
-        }
-        None
     }
 
     pub fn effective_pin(&self, src: &SubscriptionSource, node: &Node) -> Option<String> {

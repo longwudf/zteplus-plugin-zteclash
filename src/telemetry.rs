@@ -1,4 +1,5 @@
 use crate::netutil::read_process_memory;
+use crate::inbound::FlowRoute;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -34,9 +35,9 @@ pub struct FlowSnapshot {
 
 struct ActiveFlow {
     id: u64,
-    client: String,
-    host: String,
-    port: u16,
+    route: FlowRoute,
+    chain: Vec<String>,
+    connected: bool,
     node: String,
     rule: String,
     via: String,
@@ -120,16 +121,13 @@ impl Telemetry {
 
     pub fn register_flow(
         &self,
-        client: String,
-        host: String,
-        port: u16,
+        route: FlowRoute,
+        chain: Vec<String>,
         node: String,
         rule: String,
         via: String,
     ) -> (u64, Arc<AtomicU64>, Arc<AtomicU64>, oneshot::Receiver<()>) {
         let id = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
-        self.opened.fetch_add(1, Ordering::Relaxed);
-        self.active.fetch_add(1, Ordering::Relaxed);
         let up = Arc::new(AtomicU64::new(0));
         let down = Arc::new(AtomicU64::new(0));
         let (tx, rx) = oneshot::channel();
@@ -138,9 +136,9 @@ impl Telemetry {
             id,
             ActiveFlow {
                 id,
-                client,
-                host,
-                port,
+                route,
+                chain,
+                connected: false,
                 node,
                 rule,
                 via,
@@ -155,8 +153,18 @@ impl Telemetry {
         (id, up, down, rx)
     }
 
+    // Pending dials are cancellable but are not established connections.
+    pub fn mark_connected(&self, id: u64) {
+        if let Some(flow) = self.flows.lock().unwrap().get_mut(&id) {
+            flow.connected = true;
+            flow.started = Instant::now();
+            self.opened.fetch_add(1, Ordering::Relaxed);
+            self.active.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn finish_flow(&self, id: u64) {
-        if self.flows.lock().unwrap().remove(&id).is_some() {
+        if self.flows.lock().unwrap().remove(&id).is_some_and(|f| f.connected) {
             self.active.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -170,6 +178,29 @@ impl Telemetry {
             }
         }
         false
+    }
+
+    pub fn recheck_routes(
+        &self,
+        rules: &crate::rules::RuleEngine,
+        proxies: &crate::groups::ProxyManager,
+        mixed: &crate::config::MixedConfig,
+    ) -> usize {
+        let mut count = 0;
+        for flow in self.flows.lock().unwrap().values_mut() {
+            if flow.close_tx.is_none() {
+                continue;
+            }
+            let (outbound, chain, rule) = flow.route.resolve(rules, proxies, mixed, Some(&flow.chain));
+            if outbound.name() == flow.node {
+                // A different rule or group can still reach the same real exit.
+                flow.chain = chain;
+                flow.rule = rule;
+            } else if let Some(tx) = flow.close_tx.take() {
+                count += usize::from(tx.send(()).is_ok());
+            }
+        }
+        count
     }
 
     pub fn disconnect_all(&self) -> usize {
@@ -188,11 +219,12 @@ impl Telemetry {
         let g = self.flows.lock().unwrap();
         let mut rows: Vec<FlowSnapshot> = g
             .values()
+            .filter(|f| f.connected)
             .map(|f| FlowSnapshot {
                 id: f.id,
-                client: f.client.clone(),
-                host: f.host.clone(),
-                port: f.port,
+                client: f.route.client.to_string(),
+                host: f.route.target.host_string(),
+                port: f.route.target.port(),
                 node: f.node.clone(),
                 rule: f.rule.clone(),
                 via: f.via.clone(),

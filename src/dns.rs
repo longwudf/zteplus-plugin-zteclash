@@ -1,6 +1,6 @@
-use crate::config::DnsConfig;
+use crate::config::{DnsConfig, RunMode};
 use crate::netutil::{dial_tcp_resolved, skip_dns_name};
-use crate::rules::{match_wildcard, RuleEngine};
+use crate::rules::{is_private_domain, match_wildcard, RuleEngine};
 use crate::transport::wrap_tls;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -15,6 +15,8 @@ use tokio::sync::watch;
 pub const FAKE_POOL_TARGET: usize = 4096;
 pub const FAKE_POOL_LIMIT: usize = 5120;
 const FAKE_TTL_SECS: u32 = 15;
+const DIRECT_MODE_TTL: u32 = 1;
+const DIRECT_RULE_TTL: u32 = 5;
 const MAPPING_GRACE: Duration = Duration::from_secs(60);
 
 struct FakeEntry {
@@ -139,7 +141,8 @@ impl FakeIpPool {
 
 struct CachedDns {
     raw_answer: Vec<u8>,
-    expires: Instant,
+    stored_at: Instant,
+    lifetime: Duration,
 }
 
 struct DnsPolicy {
@@ -259,12 +262,10 @@ impl DnsServerState {
             !filter_matched
         };
         let eligible = dns_cfg.fake_ip && allow_fake && qclass == 1;
-        let wants_proxy = eligible && rules.should_fake_ip(&domain);
-        let paused_proxy = eligible && !rules.enabled
-            && matches!(qtype, 1 | 28 | 64 | 65)
-            && rules.evaluate(&domain, None, 443, None, None).is_proxy;
+        let mapped = eligible && matches!(qtype, 1 | 28 | 64 | 65) && rules.needs_mapping(&domain);
+        let paused_proxy = mapped && !rules.enabled;
 
-        if wants_proxy {
+        if mapped && rules.enabled {
             // Suppress HTTPS(65)/SVCB(64) and AAAA(28) so clients immediately use Fake-IP IPv4 TCP
             if (qtype == 65 || qtype == 64) && dns_cfg.filter_https_svcb {
                 self.hits_proxy.fetch_add(1, Ordering::Relaxed);
@@ -284,22 +285,34 @@ impl DnsServerState {
             }
         }
 
+        // A real address held by a client bypasses the Fake-IP redirect. Limit
+        // its lifetime before a change, including on hits in the router cache.
+        let client_limit = if eligible && matches!(qtype, 1 | 28 | 64 | 65)
+            && !is_private_domain(&domain)
+        {
+            if paused_proxy || rules.mode == RunMode::Direct {
+                DIRECT_MODE_TTL
+            } else {
+                DIRECT_RULE_TTL
+            }
+        } else {
+            u32::MAX
+        };
         self.hits_direct.fetch_add(1, Ordering::Relaxed);
 
         // 3. Check in-memory LRU DNS cache (capped at 512 entries to save RAM)
         {
             let mut cache = self.cache.lock().unwrap();
             if let Some(hit) = cache.get(&(domain.clone(), qtype)) {
-                if Instant::now() < hit.expires {
+                let age = hit.stored_at.elapsed();
+                if age < hit.lifetime {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     let mut resp = hit.raw_answer.clone();
                     if resp.len() >= 2 {
                         resp[0] = txid[0];
                         resp[1] = txid[1];
                     }
-                    if paused_proxy {
-                        limit_pause_ttl(&mut resp)?;
-                    }
+                    adjust_reply_ttls(&mut resp, age.as_secs() as u32, client_limit)?;
                     return Some(resp);
                 } else {
                     cache.remove(&(domain.clone(), qtype));
@@ -326,15 +339,21 @@ impl DnsServerState {
         };
 
         match resp {
-            Ok(mut ans) => {
-                if paused_proxy {
-                    limit_pause_ttl(&mut ans)?;
+            Ok(ans) => {
+                // Keep original TTLs internally. The shortened client TTL must
+                // never extend a zero/short upstream TTL or cause a DNS storm.
+                let mut reply = ans.clone();
+                let Some(ttl) = adjust_reply_ttls(&mut reply, 0, client_limit) else {
+                    // A truncated reply can still trigger a TCP retry.
                     return Some(ans);
+                };
+                if paused_proxy || ttl == 0 || ans[2] & 2 != 0 || ans[3] & 15 != 0 {
+                    return Some(reply);
                 }
                 let mut cache = self.cache.lock().unwrap();
                 if cache.len() >= 512 {
                     let now = Instant::now();
-                    cache.retain(|_, v| v.expires > now);
+                    cache.retain(|_, v| now.duration_since(v.stored_at) < v.lifetime);
                     if cache.len() >= 512 {
                         if let Some(k) = cache.keys().next().cloned() {
                             cache.remove(&k);
@@ -344,11 +363,12 @@ impl DnsServerState {
                 cache.insert(
                     (domain, qtype),
                     CachedDns {
-                        raw_answer: ans.clone(),
-                        expires: Instant::now() + Duration::from_secs(60),
+                        raw_answer: ans,
+                        stored_at: Instant::now(),
+                        lifetime: Duration::from_secs(u64::from(ttl.min(60))),
                     },
                 );
-                Some(ans)
+                Some(reply)
             }
             Err(_) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
@@ -535,13 +555,15 @@ async fn serve_tcp(tcp: TcpListener, state: Arc<DnsServerState>, sem: Arc<tokio:
     }
 }
 
-// A client may keep a direct result across a quick pause/resume. Limit only
-// address-related lookups that would use Fake-IP when the core is running.
-// Include alias chains and negative SOA TTLs, never the OPT pseudo-record.
-fn limit_pause_ttl(packet: &mut [u8]) -> Option<()> {
+// Return the upstream lifetime for the router cache, independently of the
+// client cap. Age alias chains and related records, never EDNS flags.
+fn adjust_reply_ttls(packet: &mut [u8], age: u32, limit: u32) -> Option<u32> {
     let read16 = |p: &[u8], i| Some(u16::from_be_bytes(p.get(i..i + 2)?.try_into().ok()?));
     let questions = read16(packet, 4)?;
-    let records = usize::from(read16(packet, 6)?) + usize::from(read16(packet, 8)?);
+    let answers = read16(packet, 6)?;
+    let records = usize::from(answers) + usize::from(read16(packet, 8)?)
+        + usize::from(read16(packet, 10)?);
+    let mut lifetime = None;
     let mut pos = 12;
     for _ in 0..questions {
         pos = skip_dns_name(packet, pos).ok()? + 4;
@@ -556,11 +578,13 @@ fn limit_pause_ttl(packet: &mut [u8]) -> Option<()> {
         }
         if class == 1 && kind != 41 {
             let ttl = u32::from_be_bytes(packet[pos + 4..pos + 8].try_into().ok()?);
-            packet[pos + 4..pos + 8].copy_from_slice(&ttl.min(1).to_be_bytes());
+            lifetime = Some(ttl.min(lifetime.unwrap_or(ttl)));
+            let remaining = ttl.saturating_sub(age).min(limit);
+            packet[pos + 4..pos + 8].copy_from_slice(&remaining.to_be_bytes());
         }
         pos = end;
     }
-    Some(())
+    Some(if answers == 0 { 0 } else { lifetime.unwrap_or(0) })
 }
 
 fn parse_qname(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
@@ -632,7 +656,7 @@ fn build_aaaa_resp(req_q: &[u8], ip: Ipv6Addr, ttl: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, RunMode};
+    use crate::config::AppConfig;
 
     #[tokio::test(flavor = "current_thread")]
     async fn pause_uses_real_dns_and_preserves_previous_mappings() {
@@ -667,6 +691,44 @@ mod tests {
         cfg.mode = RunMode::Global;
         dns.update(cfg.dns.clone(), compile(&cfg));
         assert_eq!(dns.handle_query(q).await.unwrap(), fake);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_cold_start_pins_play_across_mode_changes_and_respects_filters() {
+        let mut cfg = AppConfig::default();
+        cfg.mode = RunMode::Direct;
+        cfg.enabled = true;
+        let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
+        let dns = DnsServerState::new("127.0.0.1:1".parse().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04play\x0agoogleapis\x03com\x00\x00\x01\x00\x01";
+        let fake = dns.handle_query(q).await.unwrap();
+        assert_eq!(&fake[fake.len()-4..fake.len()-2], &[198, 18]);
+        for mode in [RunMode::Rule, RunMode::Global, RunMode::Direct, RunMode::Rule, RunMode::Direct] {
+            cfg.mode = mode;
+            dns.update(cfg.dns.clone(), compile(&cfg));
+            assert_eq!(dns.handle_query(q).await.unwrap(), fake);
+            for qt in [28, 64, 65] {
+                let mut query = *q;
+                query[q.len()-3] = qt;
+                assert_eq!(dns.handle_query(&query).await.unwrap(), build_empty_resp(&query, 0));
+            }
+        }
+        let real = Ipv4Addr::new(192, 0, 2, 1);
+        dns.cache.lock().unwrap().insert(("play.googleapis.com".into(), 1), CachedDns {
+            raw_answer: build_a_resp(q, real, 300),
+            stored_at: Instant::now(),
+            lifetime: Duration::from_secs(60),
+        });
+        cfg.dns.fake_ip_filter.push("play.googleapis.com".into());
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        assert_eq!(&dns.handle_query(q).await.unwrap()[q.len()+12..], &real.octets());
+        cfg.dns.fake_ip_filter_mode = "whitelist".into();
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        assert_eq!(dns.handle_query(q).await.unwrap(), fake);
+        cfg.dns.hosts.insert("play.googleapis.com".into(), real.to_string());
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        assert_eq!(dns.handle_query(q).await.unwrap(), build_a_resp(q, real, 60));
+        assert_eq!(dns.fake_pool.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -705,8 +767,55 @@ mod tests {
         packet.extend_from_slice(b"\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00");
         let mut expected = packet.clone();
         expected[q.len() + 6..q.len() + 10].copy_from_slice(&1u32.to_be_bytes());
-        limit_pause_ttl(&mut packet).unwrap();
+        assert_eq!(adjust_reply_ttls(&mut packet, 0, 1), Some(0));
         assert_eq!(packet, expected);
-        assert!(limit_pause_ttl(&mut packet[..q.len() + 4]).is_none());
+        assert!(adjust_reply_ttls(&mut packet[..q.len() + 4], 0, 1).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn real_cache_hit_respects_mode_then_yields_to_fake_ip() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.enabled = true;
+        let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
+        let dns = DnsServerState::new(upstream.local_addr().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0dunlisted-demo\x07example\x03org\x00\x00\x01\x00\x01";
+        let ip = Ipv4Addr::new(192, 0, 2, 7);
+        let serve_once = async {
+            let mut buf = [0; 512];
+            let (_, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            upstream.send_to(&build_a_resp(q, ip, 300), peer).await.unwrap();
+        };
+        let (answer, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dns.handle_query(q), serve_once)
+        }).await.unwrap();
+        assert_eq!(answer.unwrap(), build_a_resp(q, ip, 5));
+        assert_eq!(dns.cache_len(), 1);
+
+        cfg.mode = RunMode::Direct;
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        assert_eq!(dns.handle_query(q).await.unwrap(), build_a_resp(q, ip, 1));
+        cfg.mode = RunMode::Rule;
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        assert_eq!(dns.handle_query(q).await.unwrap(), build_a_resp(q, ip, 5));
+
+        cfg.rules.preset = crate::config::RulePreset::BypassCn;
+        dns.update(cfg.dns.clone(), compile(&cfg));
+        let fake = dns.handle_query(q).await.unwrap();
+        assert_eq!(&fake[fake.len() - 4..fake.len() - 2], &[198, 18]);
+        assert_eq!(dns.cache_hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn client_cap_never_extends_upstream_lifetime() {
+        let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x1c\x00\x01";
+        for (ttl, age, cap, expected) in [
+            (300, 0, 5, 5), (3, 2, 5, 1), (7, 8, 5, 0), (0, 0, 1, 0), (300, 3, u32::MAX, 297),
+        ] {
+            let ip = "2001:db8::1".parse().unwrap();
+            let mut packet = build_aaaa_resp(q, ip, ttl);
+            assert_eq!(adjust_reply_ttls(&mut packet, age, cap), Some(ttl));
+            assert_eq!(packet, build_aaaa_resp(q, ip, expected));
+        }
     }
 }

@@ -42,6 +42,7 @@
   let previewTicket = null;
   let certTarget = null;
   let editingGroupIdx = -1;
+  let editingSubId = null;
   let devicesDraft = [];
   let providersDraft = [];
   let openGroups = new Set();
@@ -217,6 +218,11 @@
       $(id)[field === "preset" ? "value" : "checked"] = data[field];
     }
     for (const k of ["enabled", "mode", "serial", "core_uptime", "active_exit", "active_chain"]) state[k] = data[k];
+    if (data.selections) {
+      const byName = new Map(data.selections.map(g => [g.name, g]));
+      for (const group of state.groups) Object.assign(group, byName.get(group.name));
+      renderProxiesWall();
+    }
     renderOverview();
   }
 
@@ -256,7 +262,7 @@
 
   function renderOverview() {
     if (!state) return;
-    $("coreVer").textContent = "v" + (state.version || "1.0.2");
+    $("coreVer").textContent = "v" + (state.version || "1.0.3");
     $("hdrMeta").textContent = `${state.profile}档 (${state.slot_capacity} 槽) · 上游 DNS ${state.upstream_dns} · CA ${state.roots_loaded ? "已加载" : "内置"}`;
     const modeZh = state.mode === "global" ? "全局模式" : state.mode === "direct" ? "直连模式" : "规则模式";
     $("annText").textContent = state.enabled
@@ -389,6 +395,13 @@
       }
 
       const isOpen = openGroups.has(g.name) || Boolean(q);
+      const typeMap = {
+        select: { text: "手动选择", cls: "blue" },
+        "url-test": { text: "⚡ 自动选优", cls: "amber" },
+        fallback: { text: "故障切换", cls: "violet" },
+        "load-balance": { text: "负载均衡", cls: "green" },
+      };
+      const tMeta = typeMap[g.type] || { text: g.type, cls: "blue" };
       const card = document.createElement("div");
       card.className = "grp-card";
       const head = document.createElement("div");
@@ -396,7 +409,7 @@
       head.innerHTML = `
         <div class="row fwrap" style="min-width:0">
           <strong>${isOpen ? "▾" : "▸"} ${esc(g.name)}</strong>
-          <span class="badge blue">${esc(g.type)}</span>
+          <span class="badge ${tMeta.cls}">${esc(tMeta.text)}</span>
           <span class="badge green">${esc(g.now)}</span>
           <small>${members.length}/${g.all.length}</small>
         </div>
@@ -433,6 +446,20 @@
         } catch (err) { toast(err.message, "err"); }
       };
       card.appendChild(head);
+      if (["url-test", "fallback"].includes(g.type)) {
+        const info = document.createElement("small");
+        info.className = "grp-status";
+        const source = state.sources.find(s => s.id === g.config?.source_id);
+        const scope = g.config?.source_id ? source?.title || "来源已删除" :
+          g.config?.include_all || !g.config?.proxies?.length ? "所有订阅" : "手选节点池";
+        const last = g.last_check ? new Date(g.last_check * 1000).toLocaleTimeString() : "";
+        const health = !g.all.length ? "无可用成员" : !last ? "等待测速" :
+          g.healthy ? `${last} · ${g.healthy} 个可用` : `${last} · 全部失败，保留当前出口`;
+        const policy = g.type === "url-test" ? `自动选优 · 阈值 ${g.tolerance} ms` : "按顺序回退";
+        info.textContent = [scope, policy, `每 ${g.interval} 秒`, health,
+          !state.enabled ? "已暂停" : g.lazy ? "按需检测" : "定时检测"].join(" · ");
+        card.appendChild(info);
+      }
 
       if (isOpen) {
         const body = document.createElement("div");
@@ -495,36 +522,110 @@
   }
 
   function toGroupConfig(g) {
-    return {
-      name: g.name, type: g.type, proxies: g.all, include_all: false,
-      url: g.url || "https://www.gstatic.com/generate_204",
-      interval: g.interval || 300, tolerance: g.tolerance || 50,
-      lazy: !!g.lazy, strategy: g.strategy || "consistent-hashing", selected: g.now,
-    };
+    // Keep the saved source/filter, never expand a dynamic pool on edit.
+    return { ...g.config };
   }
 
-  function openGroupEditor(idx) {
+  let memberDraft = [];
+  const namedMembers = () => $("geMembers").value === memberDraft.join(", ") ? memberDraft :
+    [...new Set($("geMembers").value.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean))];
+  function renderGroupChoices() {
+    const chosen = new Set(namedMembers());
+    const query = $("geSearch").value.trim().toLowerCase();
+    $("geCount").textContent = "已选 " + chosen.size + " 个成员";
+    $("geChoices").innerHTML = state.nodes
+      .filter(n => (n.name + " " + n.source_title).toLowerCase().includes(query))
+      .map(n => `<label class="check"><input type="checkbox" value="${esc(n.name)}" ${chosen.has(n.name) ? "checked" : ""} />
+        <span>${esc(n.name)} <small>${esc(n.source_title)}</small></span></label>`).join("") || "<small>没有匹配的节点</small>";
+  }
+
+  function updateGroupFields() {
+    const type = $("geType").value, scope = $("geScope").value;
+    const automatic = type === "url-test" || type === "fallback";
+    $("geStrategyField").hidden = type !== "load-balance";
+    $("geTesting").hidden = !automatic;
+    $("geTolField").hidden = type !== "url-test";
+    $("geSourceField").hidden = scope !== "source";
+    $("geFilters").hidden = scope === "pool";
+    $("gePool").hidden = scope !== "pool";
+    $("geMemberField").hidden = scope === "source" || (scope === "all" && automatic && !$("geMembers").value);
+    const overrides = [state.urltest_interval && `间隔 ${state.urltest_interval} 秒`,
+      type === "url-test" && state.urltest_tolerance && `阈值 ${state.urltest_tolerance} ms`].filter(Boolean);
+    $("geHelp").textContent = (type === "url-test"
+      ? "首次选用延迟最低的节点。后续仅在快过当前节点的时间超过阈值时切换，当前节点失败时立即改选。"
+      : "按成员顺序选用首个可用节点。") + " 全部失败时保留当前出口，下一轮重试。" +
+      (overrides.length ? " 全局覆写生效中，" + overrides.join("，") + "。" : "");
+    if (scope === "pool") renderGroupChoices();
+  }
+
+  function openGroupEditor(idx, presetType) {
     editingGroupIdx = idx;
+    const g = idx >= 0 ? toGroupConfig(state.groups[idx]) : {};
+    const isNewAuto = idx < 0 && presetType === "url-test";
     $("groupEditor").hidden = false;
-    if (idx >= 0) {
-      const g = state.groups[idx];
-      $("grpEditTitle").textContent = "编辑策略组 · " + g.name;
-      $("geName").value = g.name; $("geType").value = g.type;
-      $("geStrategy").value = g.strategy || "consistent-hashing";
-      $("geTol").value = g.tolerance || 50; $("geInt").value = g.interval || 300;
-      $("geMembers").value = g.all.join(", ");
-      $("geIncAll").checked = false; $("geLazy").checked = !!g.lazy;
-      $("geFilter").value = ""; $("geExclude").value = "";
-    } else {
-      $("grpEditTitle").textContent = "新建策略组";
-      $("geName").value = ""; $("geType").value = "select"; $("geMembers").value = "";
-      $("geFilter").value = ""; $("geExclude").value = "";
-      $("geIncAll").checked = true; $("geLazy").checked = true;
+    $("grpEditTitle").textContent = idx >= 0 ? "编辑策略组 · " + g.name : (isNewAuto ? "⚡ 新建自动选优策略组" : "新建策略组");
+    const defaultAutoName = (state.groups || []).some((x) => x.name === "⚡ 自动选优") ? "⚡ 自动选优-2" : "⚡ 自动选优";
+    $("geName").value = g.name || (isNewAuto ? defaultAutoName : "");
+    $("geType").value = g.type || presetType || "select";
+    $("geStrategy").value = g.strategy || "consistent-hashing";
+    $("geTol").value = g.tolerance ?? 50; $("geInt").value = g.interval ?? 300;
+    memberDraft = [...(g.proxies || [])];
+    $("geMembers").value = memberDraft.join(", ");
+    $("geScope").value = g.source_id ? "source" : g.include_all || !g.proxies?.length ? "all" : "pool";
+    $("geSource").innerHTML = state.sources.map(s =>
+      `<option value="${esc(s.id)}">${esc(s.title)} · ${s.node_count} 个节点</option>`).join("");
+    if (g.source_id) $("geSource").value = g.source_id;
+    $("geSearch").value = "";
+    $("geLazy").checked = !!g.lazy;
+    $("geDefault").checked = g.name === state.default_group;
+    $("geDefault").disabled = $("geDefault").checked;
+    const mainSel = (state.groups || []).find((x) => x.name === state.default_group && x.type === "select");
+    $("geJoinMainWrap").hidden = !mainSel || idx >= 0;
+    $("geJoinMain").checked = Boolean(mainSel && isNewAuto);
+    $("geFilter").value = g.filter || ""; $("geExclude").value = g.exclude_filter || "";
+    $("geUrl").value = g.url || "";
+    updateGroupFields();
+    $("groupEditor").scrollIntoView({block:"nearest"});
+  }
+
+  function renderPanelRules() {
+    if (!state) return;
+    const q = ($("panelRuleSearch").value || "").trim().toLowerCase();
+    const r = state.rules || {};
+    const rows = [];
+    for (const d of r.extra_direct || []) rows.push({ kind: "直连域名", value: d, target: "DIRECT" });
+    for (const p of r.extra_proxy || []) rows.push({ kind: "代理域名", value: p, target: state.default_group || "PROXY" });
+    for (const cr of r.custom_rules || []) rows.push({ kind: cr.kind, value: cr.value || "—", target: cr.target });
+    for (const [cat, target] of Object.entries(r.app_groups || {})) {
+      if (target) rows.push({ kind: "应用分流", value: cat, target });
     }
+    const presetDesc = {
+      bypass_cn: "绕过大陆（GEOSITE,cn 直连，其余代理）",
+      community: "仅代理列表（内置代理列表走代理，其余直连）",
+      global: "关闭绕过（公网域名默认代理）",
+      custom: "纯自定义规则（未命中时直连）",
+    }[r.preset] || r.preset;
+    rows.push({ kind: "PRESET", value: presetDesc, target: r.preset === "custom" ? "DIRECT" : (state.default_group || "PROXY") });
+
+    $("ruleTabCnt").textContent = String(rows.length);
+    $("panelRulesMeta").textContent = `共 ${rows.length} 条生效规则 · 远程规则集 ${(r.providers || []).length} 个`;
+    const filtered = q ? rows.filter((x) => `${x.kind} ${x.value} ${x.target}`.toLowerCase().includes(q)) : rows;
+    const tb = $("panelRulesTbody");
+    tb.innerHTML = "";
+    if (!filtered.length) {
+      tb.innerHTML = `<tr><td colspan="4" class="muted">没有匹配的规则</td></tr>`;
+      return;
+    }
+    filtered.slice(0, 300).forEach((item, i) => {
+      const tr = document.createElement("tr");
+      const tCls = item.target === "DIRECT" ? "green" : item.target === "REJECT" ? "red" : "blue";
+      tr.innerHTML = `<td>${i + 1}</td><td><span class="badge">${esc(item.kind)}</span></td><td class="wrap mono">${esc(item.value)}</td><td><span class="badge ${tCls}">${esc(item.target)}</span></td>`;
+      tb.appendChild(tr);
+    });
   }
 
   function openCertPanel(n) {
-    certTarget = n;
+    certTarget = { ...n, name: n.original_name || n.name, key: n.name };
     $("certPanel").hidden = false;
     $("cpTitle").textContent = `TLS 证书设置 · ${n.name}`;
     $("cpFp").value = ""; $("cpPemFile").value = "";
@@ -727,10 +828,22 @@
         <td><label class="plugin-switch sm"><input type="checkbox" data-skip ${s.allow_skip_verify ? "checked" : ""} /><span class="plugin-slider"></span></label></td>
         <td>
           <div class="row">
+            <button class="oc-btn sm" data-ed>编辑</button>
             ${s.has_url ? `<button class="oc-btn oc-btn-soft sm" data-rf>更新配置</button>` : `<span class="badge">本地</span>`}
             <button class="oc-btn oc-btn-danger sm" data-del>删除</button>
           </div>
         </td>`;
+      tr.querySelector("[data-ed]").onclick = () => {
+        editingSubId = s.id;
+        $("seTitleHead").textContent = "编辑订阅 · " + s.title;
+        $("seTitle").value = s.title || "";
+        $("seUA").value = s.user_agent || "";
+        $("seIncFilter").value = s.include_filter || "";
+        $("seExcFilter").value = s.exclude_filter || "";
+        $("seHeaders").value = (s.custom_headers || []).join("\n");
+        $("subEditPanel").hidden = false;
+        $("subEditPanel").scrollIntoView({ block: "nearest" });
+      };
       tr.querySelector("[data-iv]").onchange = async (ev) => {
         await api("sources/options", { id: s.id, interval_hours: Number(ev.target.value) });
         toast("自动更新周期已保存");
@@ -834,6 +947,7 @@
     state._latencies = prevLats;
     renderOverview();
     renderProxiesWall();
+    renderPanelRules();
     renderSettings();
     renderOverwrite();
     renderSubscribe();
@@ -843,8 +957,8 @@
     try {
       const wantConns = forceDetails || (activeTab === "panel" && activeSub.panel === "p-conns");
       const m = await api("metrics" + (wantConns ? "?details=1" : ""));
-      if (state && m.serial > state.serial && !pending.length) await syncOverview();
       if (state && m.latencies) Object.assign(state._latencies, m.latencies);
+      if (state && m.serial > state.serial && !pending.length) await syncOverview();
       const last = m.history && m.history.length ? m.history[m.history.length - 1] : { up: 0, down: 0 };
       $("stDown").textContent = fmtBytes(last.down) + "/s";
       $("stUp").textContent = fmtBytes(last.up) + "/s";
@@ -855,7 +969,7 @@
       $("stRss").textContent = m.rss > 0 ? (m.rss / 1048576).toFixed(2) + " MiB" : "—";
       $("stLoad").textContent = m.load_avg || "0.00";
       $("stFake").textContent = String(m.fake_used || 0);
-      $("stDns").textContent = `DNS 代理 ${m.dns_proxy || 0} / 直连 ${m.dns_direct || 0} · 缓存命中 ${m.dns_cache_hits || 0}`;
+      $("stDns").textContent = `DNS 虚拟解析 ${m.dns_proxy || 0} / 真实解析 ${m.dns_direct || 0} · 缓存命中 ${m.dns_cache_hits || 0}`;
       // A metrics request sent before a restart must not restore the old timer.
       if (state && m.serial === state.serial) {
         state.core_uptime = m.core_uptime;
@@ -967,6 +1081,7 @@
 
     $("ovSubSelect").onchange = renderOvSubQuota;
     $("btnGoSubscribe").onclick = () => switchTab("subscribe");
+    $("btnGoOverwrite").onclick = () => switchTab("overwrite");
     $("btnOpenPanel").onclick = () => switchTab("panel");
     $("btnCopyApi").onclick = () => copyText(new URL("./", location.href).href.replace(/\/$/, ""), "外部控制地址");
     $("btnCopyMix").onclick = () => copyText(`${state?.lan_ip || "192.168.5.1"}:${state?.mixed?.port || 7890}`, "混合代理地址");
@@ -1054,26 +1169,60 @@
       else groups.forEach((g) => openGroups.add(g.name));
       renderProxiesWall();
     };
+    $("btnAddAutoGroup").onclick = () => openGroupEditor(-1, "url-test");
     $("btnAddGroup").onclick = () => openGroupEditor(-1);
     $("btnCancelGroup").onclick = () => { $("groupEditor").hidden = true; };
+    $("panelRuleSearch").oninput = renderPanelRules;
+    $("geScope").onchange = () => {
+      if ($("geScope").value === "all" && ["url-test","fallback"].includes($("geType").value)) $("geMembers").value = "";
+      updateGroupFields();
+    };
+    $("geType").onchange = updateGroupFields;
+    $("geSearch").oninput = renderGroupChoices;
+    $("geMembers").oninput = renderGroupChoices;
+    $("geChoices").onchange = ({target}) => {
+      const chosen = new Set(namedMembers());
+      if (target.checked) chosen.add(target.value); else chosen.delete(target.value);
+      memberDraft = [...chosen];
+      $("geMembers").value = memberDraft.join(", ");
+      $("geCount").textContent = "已选 " + chosen.size + " 个成员";
+    };
     $("btnSaveGroup").onclick = async () => {
-      const name = $("geName").value.trim();
+      const name = $("geName").value.trim(), scope = $("geScope").value;
       if (!name) return toast("请输入组名称", "err");
+      if (scope === "source" && !$("geSource").value) return toast("请选择订阅来源", "err");
+      if (scope === "pool" && !namedMembers().length) return toast("请至少选择一个节点", "err");
+      const next = state.groups.map(toGroupConfig), old = next[editingGroupIdx];
+      const interval = Number($("geInt").value), tolerance = Number($("geTol").value);
+      if (!$("geTesting").hidden) {
+        if (!Number.isInteger(interval) || interval < 1 || interval > 86400) return toast("测速间隔须为 1 至 86400 秒", "err");
+        if (!Number.isInteger(tolerance) || tolerance < 0 || tolerance > 5000) return toast("阈值须为 0 至 5000 毫秒", "err");
+        if ($("geUrl").value && (!/^https?:\/\//i.test($("geUrl").value) || !$("geUrl").checkValidity())) return toast("请填写有效的 HTTP 或 HTTPS 地址", "err");
+      }
       const cfg = {
         name, type: $("geType").value, strategy: $("geStrategy").value,
-        proxies: $("geMembers").value.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean),
-        include_all: $("geIncAll").checked,
-        filter: $("geFilter").value.trim() || null, exclude_filter: $("geExclude").value.trim() || null,
-        url: state?.test_url || "https://www.gstatic.com/generate_204",
-        interval: Number($("geInt").value) || 300, tolerance: Number($("geTol").value) || 50,
-        lazy: $("geLazy").checked,
+        proxies: scope === "source" ? [] : namedMembers(),
+        include_all: scope === "all", source_id: scope === "source" ? $("geSource").value : null,
+        filter: scope !== "pool" && $("geFilter").value.trim() || null,
+        exclude_filter: scope !== "pool" && $("geExclude").value.trim() || null,
+        url: $("geUrl").value.trim(), interval, tolerance, lazy: $("geLazy").checked,
+        selected: old?.selected ?? null,
       };
-      const next = state.groups.map(toGroupConfig);
-      if (editingGroupIdx >= 0) next[editingGroupIdx] = cfg; else next.push(cfg);
+      if (old) next[editingGroupIdx] = cfg; else next.push(cfg);
+      if (!old && !$("geJoinMainWrap").hidden && $("geJoinMain").checked) {
+        const mainIdx = next.findIndex((x) => x.name === state.default_group && x.type === "select");
+        if (mainIdx >= 0 && next[mainIdx].name !== name && !(next[mainIdx].proxies || []).includes(name)) {
+          next[mainIdx] = { ...next[mainIdx], proxies: [name, ...(next[mainIdx].proxies || [])] };
+        }
+      }
+      const makeDefault = $("geDefault").checked || old?.name === state.default_group;
       try {
-        await api("groups/save", { groups: next });
+        await api("groups/save", { groups: next, default_group: makeDefault ? name : undefined });
         $("groupEditor").hidden = true; openGroups.add(name);
         toast("策略组已保存"); await loadStatus();
+        if (state.enabled && (cfg.type === "url-test" || cfg.type === "fallback")) {
+          api("groups/test", { group: name }).then(() => loadStatus()).catch(() => {});
+        }
       } catch (err) { toast(err.message, "err"); }
     };
 
@@ -1092,7 +1241,7 @@
       if (!certTarget) return;
       $("cpMsg").textContent = "试连中...";
       try {
-        const r = await api("nodes/probe", { name: certTarget.name, trial_pin: $("cpFp").value.trim() });
+        const r = await api("nodes/probe", { name: certTarget.key, trial_pin: $("cpFp").value.trim() });
         $("cpMsg").textContent = `试连成功 · ${r.millis} ms`;
       } catch (err) { $("cpMsg").textContent = "试连失败 · " + err.message; }
     };
@@ -1141,7 +1290,7 @@
 
     $("btnFillCommonPorts").onclick = () => {
       $("tcCommonPorts").value = DEFAULT_COMMON_PORTS;
-      toast("已填入 OpenClash 常用端口表，请点击「保存配置」生效");
+      toast("已填入常用端口表，请点击「保存配置」生效");
     };
     const saveTraffic = async (label) => {
       try {
@@ -1285,6 +1434,23 @@
     };
 
     // Subscribe
+    $("btnCancelSubEdit").onclick = () => { $("subEditPanel").hidden = true; editingSubId = null; };
+    $("btnSaveSubEdit").onclick = async () => {
+      if (!editingSubId) return;
+      try {
+        await api("sources/options", {
+          id: editingSubId,
+          title: $("seTitle").value.trim(),
+          user_agent: $("seUA").value.trim(),
+          include_filter: $("seIncFilter").value.trim(),
+          exclude_filter: $("seExcFilter").value.trim(),
+          custom_headers: $("seHeaders").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        });
+        $("subEditPanel").hidden = true; editingSubId = null;
+        toast("订阅配置已保存（筛选规则将在下次更新生效）");
+        await loadStatus();
+      } catch (err) { toast(err.message, "err"); }
+    };
     $("subUA").onchange = () => { $("subUACustom").hidden = $("subUA").value !== "__custom"; };
     $("subFile").onchange = async (ev) => {
       const f = ev.target.files?.[0]; if (!f) return;
@@ -1307,6 +1473,7 @@
         previewTicket = r.ticket;
         const skipCnt = (r.nodes || []).filter((n) => n.skip_req).length;
         const box = $("subPreviewBox"); box.hidden = false;
+        const hasAuto = (r.groups || []).some((g) => g.type === "url-test");
         box.innerHTML = `
           <div class="row between fwrap">
             <strong>${esc(r.title)} (${esc(r.format)})</strong>
@@ -1319,6 +1486,7 @@
           </div>
           <div class="row fwrap">
             <label class="check"><input id="impGroups" type="checkbox" ${r.group_count > 0 ? "checked" : ""} />导入策略组</label>
+            <label class="check"><input id="impAutoGroup" type="checkbox" ${!hasAuto ? "checked" : ""} />自动生成「⚡ 自动选优」组</label>
             <label class="check"><input id="impRules" type="checkbox" />导入分流规则</label>
             <label class="check"><input id="impSkipVerify" type="checkbox" checked />允许 skip-cert-verify</label>
             <button class="oc-btn oc-btn-apply sm" id="btnCommitSub">保存配置并导入</button>
@@ -1327,6 +1495,7 @@
           try {
             await api("sources/commit", {
               ticket: previewTicket, import_groups: $("impGroups").checked,
+              create_auto_group: $("impAutoGroup").checked,
               import_rules: $("impRules").checked, allow_skip_verify: $("impSkipVerify").checked,
               interval_hours: 0,
               include_filter: $("subIncFilter").value.trim(),
@@ -1361,7 +1530,7 @@
     $("btnCfgExportYaml").onclick = () => {
       const a = document.createElement("a");
       a.href = "./api/config/export.yaml";
-      a.download = "openclash-config.yaml";
+      a.download = "zteclash-config.yaml";
       a.click();
     };
     $("btnCfgDownload").onclick = async () => {

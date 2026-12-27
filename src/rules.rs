@@ -355,10 +355,22 @@ impl RuleEngine {
         src_ip: Option<IpAddr>,
         src_mac: Option<&str>,
     ) -> RouteDecision {
+        self.evaluate_mode(self.mode, raw_domain, dst_ip, dst_port, src_ip, src_mac)
+    }
+
+    fn evaluate_mode(
+        &self,
+        mode: RunMode,
+        raw_domain: &str,
+        dst_ip: Option<IpAddr>,
+        dst_port: u16,
+        src_ip: Option<IpAddr>,
+        src_mac: Option<&str>,
+    ) -> RouteDecision {
         let domain = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
 
         // 1. Direct mode bypasses everything cleanly
-        if self.mode == RunMode::Direct {
+        if mode == RunMode::Direct {
             return RouteDecision {
                 target: "DIRECT".into(),
                 rule: "直连模式".into(),
@@ -368,7 +380,7 @@ impl RuleEngine {
 
         // 2. Always protect reserved/private local hostnames & LAN IPs
         if !domain.is_empty() {
-            if is_reserved_domain(&domain) || geosite::catalog().has("private", &domain) {
+            if is_private_domain(&domain) {
                 return RouteDecision {
                     target: "DIRECT".into(),
                     rule: "保留/私有域名".into(),
@@ -426,7 +438,7 @@ impl RuleEngine {
         }
 
         // 4. Global mode sends all non-private traffic to default group
-        if self.mode == RunMode::Global {
+        if mode == RunMode::Global {
             return decision(&self.default_group, "全局模式");
         }
 
@@ -533,13 +545,15 @@ impl RuleEngine {
         decision("DIRECT", "默认直连")
     }
 
-    /// Quick DNS-time check: should this domain receive a Fake-IP?
+    // Direct changes the egress of a connection, not the address that a
+    // rule-routed client caches. This also works on a cold start in Direct.
+    pub fn needs_mapping(&self, domain: &str) -> bool {
+        let mode = if self.mode == RunMode::Direct { RunMode::Rule } else { self.mode };
+        self.evaluate_mode(mode, domain, None, 443, None, None).is_proxy
+    }
+
     pub fn should_fake_ip(&self, domain: &str) -> bool {
-        if !self.enabled || self.mode == RunMode::Direct {
-            return false;
-        }
-        let d = self.evaluate(domain, None, 443, None, None);
-        d.is_proxy
+        self.enabled && self.needs_mapping(domain)
     }
 }
 
@@ -587,6 +601,10 @@ pub fn has_domain_suffix(set: &HashSet<String>, domain: &str) -> bool {
             None => return false,
         }
     }
+}
+
+pub fn is_private_domain(domain: &str) -> bool {
+    is_reserved_domain(domain) || geosite::catalog().has("private", domain)
 }
 
 pub fn is_reserved_domain(domain: &str) -> bool {
@@ -712,7 +730,7 @@ mod overview_tests {
     use super::*;
 
     #[test]
-    fn mode_preset_and_dns_follow_the_same_policy() {
+    fn direct_keeps_rule_mappings_but_changes_egress() {
         let mut cfg = AppConfig::default();
         cfg.enabled = true;
         for (mode, preset, proxy) in [
@@ -730,7 +748,8 @@ mod overview_tests {
             for (host, expected) in ["www.baidu.com", "www.google.com", "unlisted-demo.example.org"].into_iter().zip(proxy) {
                 let d = rules.evaluate(host, None, 443, None, None);
                 assert_eq!(d.is_proxy, expected, "{mode:?} {preset:?} {host} {d:?}");
-                assert_eq!(rules.should_fake_ip(host), expected);
+                let mapped = if mode == RunMode::Direct { host != "www.baidu.com" } else { expected };
+                assert_eq!(rules.should_fake_ip(host), mapped);
             }
             assert!(!rules.should_fake_ip("localhost"));
         }

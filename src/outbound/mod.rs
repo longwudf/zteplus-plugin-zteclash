@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub type DialFuture<'a> = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send + 'a>>;
 
@@ -112,21 +112,19 @@ pub async fn probe_outbound(outbound: &dyn Outbound, test_url: &str) -> Result<P
         .map_err(|_| "发送测速请求失败".to_string())?;
     let _ = io_stream.flush().await;
 
-    let mut resp = [0u8; 64];
-    let n = tokio::time::timeout(Duration::from_secs(6), io_stream.read(&mut resp))
+    // Status lines can arrive in several TCP segments. A fast HTTP error
+    // must not win an automatic latency test.
+    let mut response = BufReader::with_capacity(256, io_stream.take(512));
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(6), response.read_line(&mut line))
         .await
         .map_err(|_| "等待测试响应超时".to_string())?
         .map_err(|_| "读取测试响应失败".to_string())?;
-    let line = std::str::from_utf8(&resp[..n]).unwrap_or("");
-    let strict_204 = test_url.contains("generate_204");
-    let ok = if strict_204 {
-        line.starts_with("HTTP/1.1 204")
-            || line.starts_with("HTTP/1.0 204")
-            || line.starts_with("HTTP/1.1 200")
-    } else {
-        line.starts_with("HTTP/1.") || line.starts_with("HTTP/2")
-    };
-    if !ok {
+    let mut parts = line.split_ascii_whitespace();
+    let valid_http = matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1" | "HTTP/2"));
+    let code = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    if !valid_http || !line.ends_with('\n') || !(200..400).contains(&code)
+        || (test_url.contains("generate_204") && !matches!(code, 200 | 204)) {
         return Err("测试站点未返回预期状态码".into());
     }
     Ok(ProbeResult {

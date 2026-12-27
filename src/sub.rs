@@ -486,6 +486,7 @@ fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
                 kind,
                 proxies,
                 include_all,
+                source_id: None,
                 filter,
                 exclude_filter,
                 url,

@@ -35,6 +35,7 @@ pub struct AppState {
     pub config: RwLock<AppConfig>,
     pub rules: RwLock<Arc<RuleEngine>>,
     pub proxies: RwLock<Arc<ProxyManager>>,
+    probe_epoch: tokio::sync::watch::Sender<()>,
     pub providers_data: RwLock<HashMap<String, RuleProviderData>>,
     pub dns: Arc<DnsServerState>,
     pub telemetry: Arc<Telemetry>,
@@ -95,6 +96,7 @@ impl AppState {
             config: RwLock::new(cfg.clone()),
             rules: RwLock::new(rule_engine),
             proxies: RwLock::new(proxy_mgr),
+            probe_epoch: tokio::sync::watch::channel(()).0,
             providers_data: RwLock::new(providers_data),
             dns,
             telemetry,
@@ -113,31 +115,35 @@ impl AppState {
             next.save_to(&self.config_path)?;
         }
         let provs = self.providers_data.read().unwrap().clone();
-        if next.urltest_tolerance > 0 || next.urltest_interval > 0 {
-            for g in &mut next.groups {
-                if next.urltest_tolerance > 0 {
-                    g.tolerance = next.urltest_tolerance;
-                }
-                if next.urltest_interval > 0 {
-                    g.interval = next.urltest_interval;
-                }
-            }
-        }
         let next_rules = Arc::new(RuleEngine::compile(&next, provs));
-        let prev_lats = self.proxies.read().unwrap().get_latencies();
+        let previous = self.proxies.read().unwrap().clone();
         let next_proxies = Arc::new(ProxyManager::build(&next, self.upstream_dns));
-        for (k, v) in prev_lats {
+        next_proxies.inherit_runtime(&previous);
+        for (k, v) in previous.get_latencies() {
             next_proxies.record_latency(&k, v);
         }
 
         self.dns.update(next.dns.clone(), next_rules.clone());
         *self.rules.write().unwrap() = next_rules;
         *self.proxies.write().unwrap() = next_proxies;
+        self.probe_epoch.send_replace(());
         self.telemetry.set_enabled(next.enabled);
         *self.config.write().unwrap() = next;
+        self.recheck_routes();
         self.serial.fetch_add(1, Ordering::Relaxed);
         self.sync_mixed_listener();
         Ok(())
+    }
+
+    pub fn recheck_routes(&self) {
+        let count = self.telemetry.recheck_routes(
+            &self.rules.read().unwrap(),
+            &self.proxies.read().unwrap(),
+            &self.config.read().unwrap().mixed,
+        );
+        if count > 0 {
+            self.telemetry.log("切换", "连接", &format!("出口已改变，断开 {count} 条旧连接"));
+        }
     }
 
     pub fn sync_mixed_listener(self: &Arc<Self>) {
@@ -234,6 +240,44 @@ impl AppState {
         Ok(count)
     }
 
+    pub async fn check_group(&self, name: &str) -> Result<HashMap<String, i64>, String> {
+        let mut epoch = self.probe_epoch.subscribe();
+        let pm = self.proxies.read().unwrap().clone();
+        let url = self.config.read().unwrap().test_url.clone();
+        let g = pm.groups.get(name).ok_or("未找到策略组")?;
+        let before = g.current.read().unwrap().clone();
+        let results = tokio::select! {
+            biased;
+            _ = epoch.changed() => return Err("配置已更新，已取消旧测速".into()),
+            result = pm.health_check_group(name, &url) => result?,
+        };
+        let after = g.current.read().unwrap().clone();
+        if before != after && matches!(g.config.kind, crate::config::GroupKind::UrlTest | crate::config::GroupKind::Fallback) {
+            self.recheck_routes();
+            self.telemetry.log("切换", "自动选优", &format!(
+                "{name} · {before} → {after}（{} ms）", results.get(&after).copied().unwrap_or(-1)
+            ));
+        } else if !results.is_empty() && results.values().all(|ms| *ms < 0) {
+            self.telemetry.log("警告", "策略组测速", &format!("{name} 全部失败，保留当前出口并等待下次检测"));
+        }
+        self.serial.fetch_add(1, Ordering::Relaxed);
+        Ok(results)
+    }
+
+    pub fn schedule_checks(self: &Arc<Self>) {
+        let cfg = self.config.read().unwrap();
+        if !cfg.enabled {
+            return;
+        }
+        let pm = self.proxies.read().unwrap();
+        for name in pm.due_groups(cfg.active_target()) {
+            let state = self.clone();
+            tokio::spawn(async move {
+                let _ = state.check_group(&name).await;
+            });
+        }
+    }
+
     pub fn start_background_tasks(self: &Arc<Self>) {
         // 1. 2-second telemetry ticker (speed chart + idle connection reaper)
         let st1 = self.clone();
@@ -245,7 +289,18 @@ impl AppState {
             }
         });
 
-        // 2. 30-second ZTEPlus Host API summary reporter & periodic group health check
+        // Independent of host reporting, subscription downloads and panel polling.
+        let scheduler = self.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(1));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                scheduler.schedule_checks();
+            }
+        });
+
+        // 2. 30-second ZTEPlus Host API summary reporter
         let st2 = self.clone();
         tokio::spawn(async move {
             let mut tick_count: u64 = 0;
@@ -285,36 +340,6 @@ impl AppState {
                     ],
                 )
                 .await;
-
-                // Periodic url-test / fallback health check for non-lazy active groups
-                if enabled && tick_count % 2 == 0 {
-                    let (test_url, auto_groups) = {
-                        let cfg = st2.config.read().unwrap();
-                        let now_s = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let pm = st2.proxies.read().unwrap();
-                        let list: Vec<String> = pm
-                            .snapshots()
-                            .into_iter()
-                            .filter(|g| {
-                                matches!(
-                                    g.kind,
-                                    crate::config::GroupKind::UrlTest
-                                        | crate::config::GroupKind::Fallback
-                                ) && !g.lazy
-                                    && now_s.saturating_sub(g.last_check) >= g.interval as u64
-                            })
-                            .map(|g| g.name)
-                            .collect();
-                        (cfg.test_url.clone(), list)
-                    };
-                    let pm = st2.proxies.read().unwrap().clone();
-                    for gname in auto_groups.into_iter().take(2) {
-                        let _ = pm.health_check_group(&gname, &test_url).await;
-                    }
-                }
 
                 // Periodic subscription auto-update (check every 10 minutes = 20 ticks)
                 if tick_count % 20 == 0 {

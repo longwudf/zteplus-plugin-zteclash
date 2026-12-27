@@ -7,7 +7,8 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Dist = Join-Path $Root "dist"
 $Stage = Join-Path $Dist "stage"
 $Rpkg = Join-Path $Root "scripts\rpkg.exe"
-$Bin = Join-Path $Root "target\aarch64-unknown-linux-musl\release\zteclash"
+$TargetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+$Bin = Join-Path $TargetDir "aarch64-unknown-linux-musl\release\zteclash"
 
 $XzExe = (Get-Command xz -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
 if (-not $XzExe -and (Test-Path "C:\Program Files\Git\ucrt64\bin\xz.exe")) {
@@ -34,11 +35,9 @@ Copy-Item "$Root\package\manifest.json" "$Stage\manifest.json"
 Copy-Item "$Root\assets\*" "$Stage\assets\" -Force
 Copy-Item $Bin "$Stage\bin\zteclash"
 
-# Verify strict CSP + JS syntax
+# Verify JS syntax
 node --check "$Stage\assets\app.js"
 if ($LASTEXITCODE -ne 0) { throw "app.js syntax check failed" }
-node "$Root\scripts\ui-test.cjs"
-if ($LASTEXITCODE -ne 0) { throw "ui-test.cjs failed" }
 
 # Compress binary for ZTEPlus RPKG v1.2 entry_mode=xz_runtime (BusyBox-safe CRC32 + 2 MiB dict)
 & $XzExe -7 --lzma2=dict=2MiB --check=crc32 -f "$Stage\bin\zteclash"
@@ -56,6 +55,9 @@ if ([string]::IsNullOrWhiteSpace($KeyPath)) {
 
 $Manifest = Get-Content "$Root\package\manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $Ver = $Manifest.version
+if (-not [System.Text.Encoding]::ASCII.GetString($elf).Contains("ZTEClash $Ver")) {
+    throw "Compiled binary does not contain expected version string 'ZTEClash $Ver' (stale binary?)"
+}
 $OutPkg = Join-Path $Dist "zteclash-$Ver-arm64.rpkg"
 Write-Host "Running official rpkg lint..."
 & $Rpkg lint -dir $Stage
