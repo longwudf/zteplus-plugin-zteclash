@@ -74,7 +74,7 @@ impl AppState {
             cfg.dns.clone(),
             rule_engine.clone(),
         ));
-        let telemetry = Arc::new(Telemetry::new());
+        let telemetry = Arc::new(Telemetry::new(cfg.enabled));
         telemetry.log("信息", "启动", "ZTEClash 引擎初始化完成");
 
         let state = Arc::new(Self {
@@ -133,6 +133,7 @@ impl AppState {
         self.dns.update(next.dns.clone(), next_rules.clone());
         *self.rules.write().unwrap() = next_rules;
         *self.proxies.write().unwrap() = next_proxies;
+        self.telemetry.set_enabled(next.enabled);
         *self.config.write().unwrap() = next;
         self.serial.fetch_add(1, Ordering::Relaxed);
         self.sync_mixed_listener();

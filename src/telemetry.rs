@@ -67,6 +67,7 @@ pub struct HostDevice {
 
 pub struct Telemetry {
     pub started: Instant,
+    enabled_since: Mutex<Option<Instant>>,
     pub up_total: AtomicU64,
     pub down_total: AtomicU64,
     pub opened: AtomicU64,
@@ -83,9 +84,10 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    pub fn new() -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
             started: Instant::now(),
+            enabled_since: Mutex::new(enabled.then(Instant::now)),
             up_total: AtomicU64::new(0),
             down_total: AtomicU64::new(0),
             opened: AtomicU64::new(0),
@@ -100,6 +102,20 @@ impl Telemetry {
             events: Mutex::new(VecDeque::with_capacity(MAX_EVENTS)),
             detail_until: Mutex::new(None),
         }
+    }
+
+    // The admin service remains alive while transparent routing is paused.
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut since = self.enabled_since.lock().unwrap();
+        if enabled {
+            since.get_or_insert_with(Instant::now);
+        } else {
+            *since = None;
+        }
+    }
+
+    pub fn core_uptime(&self) -> u64 {
+        self.enabled_since.lock().unwrap().map_or(0, |t| t.elapsed().as_secs())
     }
 
     pub fn register_flow(
@@ -390,4 +406,25 @@ async fn host_api_request(method: &str, full_url: &str, token: &str, body: Optio
     let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw)).await;
     let pos = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or(())?;
     String::from_utf8(raw[pos + 4..].to_vec()).map_err(|_| ())
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+
+    #[test]
+    fn routing_uptime_survives_edits_but_not_a_pause() {
+        let metrics = Telemetry::new(false);
+        assert_eq!(metrics.core_uptime(), 0);
+        metrics.set_enabled(true);
+        let earlier = Instant::now() - Duration::from_secs(90);
+        *metrics.enabled_since.lock().unwrap() = Some(earlier);
+        metrics.set_enabled(true);
+        assert!(metrics.core_uptime() >= 90);
+        metrics.set_enabled(false);
+        assert_eq!(metrics.core_uptime(), 0);
+        metrics.set_enabled(true);
+        assert!(metrics.enabled_since.lock().unwrap().unwrap() > earlier);
+        assert!(Telemetry::new(true).enabled_since.lock().unwrap().is_some());
+    }
 }

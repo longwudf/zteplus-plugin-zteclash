@@ -216,7 +216,7 @@
       obj[key] = data[field];
       $(id)[field === "preset" ? "value" : "checked"] = data[field];
     }
-    for (const k of ["enabled", "mode", "serial", "active_exit", "active_chain"]) state[k] = data[k];
+    for (const k of ["enabled", "mode", "serial", "core_uptime", "active_exit", "active_chain"]) state[k] = data[k];
     renderOverview();
   }
 
@@ -250,6 +250,10 @@
     }
   }
 
+  function renderCoreUptime() {
+    $("coreUptime").textContent = state.enabled ? "本次运行 " + fmtDur(state.core_uptime) : "已停止计时";
+  }
+
   function renderOverview() {
     if (!state) return;
     $("coreVer").textContent = "v" + (state.version || "1.0.2");
@@ -261,6 +265,7 @@
     $("annChain").textContent = (state.active_chain || ["DIRECT"]).join(" → ");
 
     paintControls();
+    renderCoreUptime();
     $("coreStatus").textContent = state.enabled ? "运行中" : "未运行";
     $("coreStatus").className = "oc-state " + (state.enabled ? "on" : "off");
 
@@ -851,7 +856,11 @@
       $("stLoad").textContent = m.load_avg || "0.00";
       $("stFake").textContent = String(m.fake_used || 0);
       $("stDns").textContent = `DNS 代理 ${m.dns_proxy || 0} / 直连 ${m.dns_direct || 0} · 缓存命中 ${m.dns_cache_hits || 0}`;
-      $("coreUptime").textContent = "运行 " + fmtDur(m.uptime);
+      // A metrics request sent before a restart must not restore the old timer.
+      if (state && m.serial === state.serial) {
+        state.core_uptime = m.core_uptime;
+        renderCoreUptime();
+      }
       renderSpeedChart(m.history);
       if (wantConns) renderConnections(m.connections);
       if (forceDetails || activeTab === "logs") {

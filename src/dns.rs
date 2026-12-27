@@ -6,10 +6,11 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
 
 pub const FAKE_POOL_TARGET: usize = 4096;
 pub const FAKE_POOL_LIMIT: usize = 5120;
@@ -141,10 +142,14 @@ struct CachedDns {
     expires: Instant,
 }
 
+struct DnsPolicy {
+    config: DnsConfig,
+    rules: Arc<RuleEngine>,
+}
+
 pub struct DnsServerState {
     pub upstream_dns: SocketAddr,
-    pub dns_cfg: RwLock<DnsConfig>,
-    pub rules: RwLock<Arc<RuleEngine>>,
+    policy: watch::Sender<Arc<DnsPolicy>>,
     pub fake_pool: Mutex<FakeIpPool>,
     cache: Mutex<HashMap<(String, u16), CachedDns>>,
     pub hits_proxy: AtomicU64,
@@ -158,8 +163,7 @@ impl DnsServerState {
     pub fn new(upstream_dns: SocketAddr, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) -> Self {
         Self {
             upstream_dns,
-            dns_cfg: RwLock::new(dns_cfg),
-            rules: RwLock::new(rules),
+            policy: watch::channel(Arc::new(DnsPolicy { config: dns_cfg, rules })).0,
             fake_pool: Mutex::new(FakeIpPool::new()),
             cache: Mutex::new(HashMap::new()),
             hits_proxy: AtomicU64::new(0),
@@ -171,8 +175,7 @@ impl DnsServerState {
     }
 
     pub fn update(&self, dns_cfg: DnsConfig, rules: Arc<RuleEngine>) {
-        *self.dns_cfg.write().unwrap() = dns_cfg;
-        *self.rules.write().unwrap() = rules;
+        self.policy.send_replace(Arc::new(DnsPolicy { config: dns_cfg, rules }));
     }
 
     pub fn flush_cache(&self) -> (usize, usize) {
@@ -191,6 +194,20 @@ impl DnsServerState {
     }
 
     pub async fn handle_query(&self, req: &[u8]) -> Option<Vec<u8>> {
+        // Cancel an in-flight lookup on a policy change. A paused real lookup
+        // must not delay or overwrite a new Fake-IP answer after resume.
+        let mut policy = self.policy.subscribe();
+        loop {
+            let snapshot = policy.borrow_and_update().clone();
+            tokio::select! {
+                biased;
+                _ = policy.changed() => continue,
+                answer = self.resolve_question(req, &snapshot) => return answer,
+            }
+        }
+    }
+
+    async fn resolve_question(&self, req: &[u8], policy: &DnsPolicy) -> Option<Vec<u8>> {
         if req.len() < 12 {
             return None;
         }
@@ -208,8 +225,8 @@ impl DnsServerState {
         let q_end = next_pos + 4;
         let domain = qname.trim_end_matches('.').to_ascii_lowercase();
 
-        let dns_cfg = self.dns_cfg.read().unwrap().clone();
-        let rules = self.rules.read().unwrap().clone();
+        let dns_cfg = &policy.config;
+        let rules = &policy.rules;
 
         // 1. Custom Hosts table (OpenClash Custom Hosts!)
         if qclass == 1 {
@@ -241,9 +258,13 @@ impl DnsServerState {
         } else {
             !filter_matched
         };
-        let wants_proxy = dns_cfg.fake_ip && allow_fake && rules.should_fake_ip(&domain);
+        let eligible = dns_cfg.fake_ip && allow_fake && qclass == 1;
+        let wants_proxy = eligible && rules.should_fake_ip(&domain);
+        let paused_proxy = eligible && !rules.enabled
+            && matches!(qtype, 1 | 28 | 64 | 65)
+            && rules.evaluate(&domain, None, 443, None, None).is_proxy;
 
-        if wants_proxy && qclass == 1 {
+        if wants_proxy {
             // Suppress HTTPS(65)/SVCB(64) and AAAA(28) so clients immediately use Fake-IP IPv4 TCP
             if (qtype == 65 || qtype == 64) && dns_cfg.filter_https_svcb {
                 self.hits_proxy.fetch_add(1, Ordering::Relaxed);
@@ -276,6 +297,9 @@ impl DnsServerState {
                         resp[0] = txid[0];
                         resp[1] = txid[1];
                     }
+                    if paused_proxy {
+                        limit_pause_ttl(&mut resp)?;
+                    }
                     return Some(resp);
                 } else {
                     cache.remove(&(domain.clone(), qtype));
@@ -302,7 +326,11 @@ impl DnsServerState {
         };
 
         match resp {
-            Ok(ans) => {
+            Ok(mut ans) => {
+                if paused_proxy {
+                    limit_pause_ttl(&mut ans)?;
+                    return Some(ans);
+                }
                 let mut cache = self.cache.lock().unwrap();
                 if cache.len() >= 512 {
                     let now = Instant::now();
@@ -507,6 +535,34 @@ async fn serve_tcp(tcp: TcpListener, state: Arc<DnsServerState>, sem: Arc<tokio:
     }
 }
 
+// A client may keep a direct result across a quick pause/resume. Limit only
+// address-related lookups that would use Fake-IP when the core is running.
+// Include alias chains and negative SOA TTLs, never the OPT pseudo-record.
+fn limit_pause_ttl(packet: &mut [u8]) -> Option<()> {
+    let read16 = |p: &[u8], i| Some(u16::from_be_bytes(p.get(i..i + 2)?.try_into().ok()?));
+    let questions = read16(packet, 4)?;
+    let records = usize::from(read16(packet, 6)?) + usize::from(read16(packet, 8)?);
+    let mut pos = 12;
+    for _ in 0..questions {
+        pos = skip_dns_name(packet, pos).ok()? + 4;
+    }
+    for _ in 0..records {
+        pos = skip_dns_name(packet, pos).ok()?;
+        let kind = read16(packet, pos)?;
+        let class = read16(packet, pos + 2)?;
+        let end = pos + 10 + usize::from(read16(packet, pos + 8)?);
+        if end > packet.len() {
+            return None;
+        }
+        if class == 1 && kind != 41 {
+            let ttl = u32::from_be_bytes(packet[pos + 4..pos + 8].try_into().ok()?);
+            packet[pos + 4..pos + 8].copy_from_slice(&ttl.min(1).to_be_bytes());
+        }
+        pos = end;
+    }
+    Some(())
+}
+
 fn parse_qname(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
     let mut name = String::with_capacity(64);
     let mut hops = 0;
@@ -602,7 +658,8 @@ mod tests {
         let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(dns.handle_query(q), answer)
         }).await.unwrap();
-        assert_eq!(result.unwrap(), real);
+        assert_eq!(result.unwrap(), build_a_resp(q, Ipv4Addr::new(192, 0, 2, 7), 1));
+        assert_eq!(dns.cache_len(), 0);
         assert_eq!(dns.fake_pool.lock().unwrap().lookup_and_pin(addr).as_deref(), Some("example.com"));
         cfg.enabled = true;
         cfg.mode = RunMode::Direct;
@@ -610,5 +667,46 @@ mod tests {
         cfg.mode = RunMode::Global;
         dns.update(cfg.dns.clone(), compile(&cfg));
         assert_eq!(dns.handle_query(q).await.unwrap(), fake);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resume_does_not_wait_for_a_stalled_play_lookup() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppConfig::default();
+        let compile = |c: &AppConfig| Arc::new(RuleEngine::compile(c, HashMap::new()));
+        let dns = DnsServerState::new(upstream.local_addr().unwrap(), cfg.dns.clone(), compile(&cfg));
+        let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04play\x0agoogleapis\x03com\x00\x00\x01\x00\x01";
+        let resume_without_reply = async {
+            let mut buf = [0; 512];
+            let _ = upstream.recv_from(&mut buf).await.unwrap();
+            cfg.enabled = true;
+            dns.update(cfg.dns.clone(), compile(&cfg));
+            // The paused request receives no response from the test resolver.
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dns.handle_query(q), resume_without_reply)
+        }).await.unwrap();
+        let answer = result.unwrap();
+        assert_eq!(&answer[answer.len() - 4..answer.len() - 2], &[198, 18]);
+        assert_eq!(dns.cache_len(), 0);
+        assert_eq!(dns.handle_query(q).await.unwrap(), answer);
+    }
+
+    #[test]
+    fn pause_ttl_preserves_aliases_ipv6_zero_ttl_and_edns() {
+        let q = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04play\x0agoogleapis\x03com\x00\x00\x1c\x00\x01";
+        let mut packet = build_empty_resp(q, 0);
+        packet[7] = 2;
+        packet[11] = 1;
+        packet.extend_from_slice(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x01\x2c\x00\x05\x02v6\xc0\x11");
+        let mut ipv6 = build_aaaa_resp(q, "2001:db8::1".parse().unwrap(), 0);
+        ipv6[q.len() + 1] = (q.len() + 12) as u8;
+        packet.extend_from_slice(&ipv6[q.len()..]);
+        packet.extend_from_slice(b"\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00");
+        let mut expected = packet.clone();
+        expected[q.len() + 6..q.len() + 10].copy_from_slice(&1u32.to_be_bytes());
+        limit_pause_ttl(&mut packet).unwrap();
+        assert_eq!(packet, expected);
+        assert!(limit_pause_ttl(&mut packet[..q.len() + 4]).is_none());
     }
 }

@@ -213,7 +213,7 @@ pub struct RouteDecision {
 
 #[derive(Clone)]
 pub struct RuleEngine {
-    enabled: bool,
+    pub(crate) enabled: bool,
     pub mode: RunMode,
     pub default_group: String,
     pub preset: RulePreset,

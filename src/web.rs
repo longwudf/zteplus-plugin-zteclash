@@ -1439,6 +1439,7 @@ fn overview_response(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         "serial": state.serial.load(Ordering::Relaxed),
         "mode": cfg.mode,
         "enabled": cfg.enabled,
+        "core_uptime": state.telemetry.core_uptime(),
         "preset": cfg.rules.preset,
         "direct_games": cfg.rules.direct_games,
         "fake_ip": cfg.dns.fake_ip,
@@ -1513,6 +1514,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         "enabled": cfg.enabled,
         "mode": cfg.mode,
         "default_group": cfg.default_group,
+        "core_uptime": state.telemetry.core_uptime(),
         "active_exit": active_ob.name(),
         "active_chain": active_chain,
         "lan_ip": state.lan_ip.to_string(),
@@ -1564,6 +1566,7 @@ fn build_metrics_json(state: &Arc<AppState>, details: bool) -> serde_json::Value
         .saturating_sub(state.slots.available_permits());
     serde_json::json!({
         "uptime": state.telemetry.started.elapsed().as_secs(),
+        "core_uptime": state.telemetry.core_uptime(),
         "rss": rss,
         "peak_rss": peak_rss,
         "load_avg": crate::netutil::read_load_avg(),
@@ -2028,10 +2031,15 @@ mod overview_api_tests {
         assert_eq!(after["mode"], "rule");
         assert_eq!(after["preset"], "bypass_cn");
         assert_eq!(after["serial"].as_i64().unwrap(), before["serial"].as_i64().unwrap() + 1);
-        assert!(state.dns.rules.read().unwrap().should_fake_ip("unlisted-demo.example.org"));
+        let query = b"\x01\x23\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0dunlisted-demo\x07example\x03org\x00\x00\x01\x00\x01";
+        let answer = state.dns.handle_query(query).await.unwrap();
+        assert_eq!(&answer[answer.len() - 4..answer.len() - 2], &[198, 18]);
         let invalid = post("/api/quick", json!({"mode":"direct","preset":"invalid"}));
         assert_eq!(dispatch_api(&invalid, &state).await.0, 400);
-        assert_eq!(overview_response(&state).1, after);
+        let current = overview_response(&state).1;
+        for key in ["serial", "mode", "preset", "enabled"] {
+            assert_eq!(current[key], after[key]);
+        }
         let saved = crate::config::AppConfig::load_from(&state.config_path).unwrap();
         assert_eq!(saved.mode, RunMode::Rule);
         assert_eq!(saved.rules.preset, crate::config::RulePreset::BypassCn);
