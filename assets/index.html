@@ -27,7 +27,7 @@
     <div class="oc-brand">
       <img src="./icon.svg" alt="ZTEClash" />
       <h1>ZTEClash</h1>
-      <span class="badge blue" id="coreVer">v1.0.3</span>
+      <span class="badge blue" id="coreVer">v1.0.4</span>
       <span class="badge amber">Pure Rust</span>
     </div>
     <div class="row fwrap">
@@ -70,7 +70,7 @@
     </button>
   </nav>
 
-  <!-- ==================== 1. 运行状态 (1:1 status.htm) ==================== -->
+  <!-- ==================== 1. 运行状态 ==================== -->
   <section id="tab-overview" class="main-cards-container">
     <div class="announcement-banner">
       <div class="row">
@@ -138,7 +138,7 @@
         </div>
         <div class="sub-card">
           <div class="card-title">快捷开关</div>
-          <div class="grid3 quick-sw-grid">
+          <div class="quick-sw-grid">
             <div class="row between"><small>域名嗅探</small><label class="plugin-switch sm"><input type="checkbox" id="qSniff" /><span class="plugin-slider"></span></label></div>
             <div class="row between"><small>禁止 IPv6</small><label class="plugin-switch sm"><input type="checkbox" id="qFilterV6" /><span class="plugin-slider"></span></label></div>
             <div class="row between"><small>游戏直连</small><label class="plugin-switch sm"><input type="checkbox" id="qDirectGames" /><span class="plugin-slider"></span></label></div>
@@ -150,20 +150,20 @@
       <div class="card-row">
         <div class="sub-card">
           <div class="card-title">
-            <span>配置文件</span>
+            <span class="row" style="gap:6px">当前订阅 <span id="ovSubBadge" class="badge green" hidden>生效中</span></span>
             <div class="row">
-              <button class="oc-ico-btn" id="btnSubRefresh" title="更新配置" hidden>
+              <button class="oc-ico-btn" id="btnSubRefresh" title="更新当前订阅" hidden>
                 <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
               </button>
               <button class="oc-ico-btn" id="btnConfigSummary" title="配置摘要">
                 <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
               </button>
-              <button class="oc-ico-btn" id="btnGoSubscribe" title="配置订阅">
+              <button class="oc-ico-btn" id="btnGoSubscribe" title="管理订阅">
                 <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
               </button>
             </div>
           </div>
-          <select id="ovSubSelect"></select>
+          <select id="ovSubSelect" title="选择并立即切换当前使用的订阅"></select>
           <div class="oc-progress" id="ovQuotaBar"><i id="ovQuotaFill" style="width:0%"></i></div>
           <small id="ovQuotaText">尚未导入配置文件，请前往「配置订阅」添加。</small>
         </div>
@@ -172,37 +172,56 @@
 
     <!-- Right Main Card -->
     <div class="main-card">
-      <!-- Row 1: Control Panel & Mix Proxy (with Copy & PAC buttons) -->
-      <div class="card-row dual-cards">
+      <!-- Row 1: Homepage Quick Node / Exit Selector -->
+      <div class="card-row">
         <div class="sub-card">
-          <div class="card-title"><span>控制面板</span><span id="ovNodeCnt" class="badge blue">0 节点</span></div>
-          <div class="row between fwrap">
-            <strong id="ovExit" style="font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:130px">DIRECT</strong>
-            <div class="row">
-              <button class="oc-ico-btn" id="btnCopyApi" title="复制外部控制地址">
-                <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <div class="card-title">
+            <span class="row" style="gap:6px;min-width:0">
+              <span>当前出口</span>
+              <span id="ovExit" class="badge green" style="max-width:190px;overflow:hidden;text-overflow:ellipsis">DIRECT</span>
+              <span id="ovExitDelay"></span>
+            </span>
+            <div class="row" style="gap:5px">
+              <span id="ovNodeCnt" class="badge blue">0 节点</span>
+              <button class="oc-ico-btn" id="btnOvProbeExit" title="测速当前节点或策略组">
+                <svg viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg>
               </button>
-              <button class="oc-btn oc-btn-blue sm" id="btnOpenPanel">打开面板</button>
+              <button class="oc-btn oc-btn-blue sm" id="btnOpenPanel">控制面板</button>
             </div>
           </div>
+          <select id="ovNodeSelect" title="直接选择当前代理出口策略组或节点"></select>
+          <small id="ovNodeHint">选择策略组或具体节点即可立即切换代理出口</small>
         </div>
+      </div>
+
+      <!-- Row 2: Mixed Proxy & External Controller API -->
+      <div class="card-row dual-cards">
         <div class="sub-card">
           <div class="card-title"><span>混合代理</span><label class="plugin-switch sm"><input type="checkbox" id="qMixed" /><span class="plugin-slider"></span></label></div>
           <div class="row between fwrap">
             <span class="mono" id="ovMixAddr">—</span>
             <div class="row">
-              <button class="oc-ico-btn" id="btnCopyMix" title="复制地址">
+              <button class="oc-ico-btn" id="btnCopyMix" title="复制混合代理地址">
                 <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
-              <button class="oc-ico-btn" id="btnGetPac" title="获取 PAC 配置">
+              <button class="oc-ico-btn" id="btnGetPac" title="复制 PAC 配置地址">
                 <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/></svg>
               </button>
             </div>
           </div>
         </div>
+        <div class="sub-card">
+          <div class="card-title"><span>外部控制 API</span><span class="badge">Clash 兼容</span></div>
+          <div class="row between fwrap">
+            <small id="ovApiHint" class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:155px">External Controller</small>
+            <button class="oc-ico-btn" id="btnCopyApi" title="复制外部控制地址">
+              <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            </button>
+          </div>
+        </div>
       </div>
 
-      <!-- Row 2: Quick Action (1:1 status.htm) -->
+      <!-- Row 3: Quick Actions -->
       <div class="card-row">
         <div class="sub-card">
           <div class="card-title">快捷操作</div>
@@ -210,12 +229,12 @@
             <button class="oc-btn sm" id="btnQuickKillConns">断开全部连接</button>
             <button class="oc-btn sm" id="btnQuickReload">重载核心配置</button>
             <button class="oc-btn sm" id="btnQuickFlushDns">清理 DNS 缓存</button>
-            <button class="oc-btn oc-btn-soft sm" id="btnQuickUpdate">更新配置</button>
+            <button class="oc-btn oc-btn-soft sm" id="btnQuickUpdate">更新订阅</button>
           </div>
         </div>
       </div>
 
-      <!-- Row 3: Statistics (1:1 status.htm 8-tile Cards + Chart toggle) -->
+      <!-- Row 4: Statistics -->
       <div class="card-row">
         <div class="sub-card">
           <div class="card-title">
@@ -295,7 +314,10 @@
     <div id="sub-p-groups" class="stack">
       <div class="row between fwrap">
         <div class="row fwrap" style="flex:1">
-          <input id="proxySearch" type="search" placeholder="搜索节点、地区或协议..." style="max-width:230px" />
+          <input id="proxySearch" type="search" placeholder="搜索节点、地区或协议..." style="max-width:210px" />
+          <select id="proxySubFilter" style="max-width:160px" title="按订阅来源筛选节点">
+            <option value="">全部订阅</option>
+          </select>
           <select id="proxySort" style="width:115px">
             <option value="default">原始顺序</option>
             <option value="latency">延迟升序</option>
@@ -414,7 +436,7 @@
     </div>
   </section>
 
-  <!-- ==================== 3. 插件设置 (1:1 settings.lua) ==================== -->
+  <!-- ==================== 3. 插件设置 ==================== -->
   <section id="tab-settings" class="panel stack" hidden>
     <div class="oc-subnav" id="setSubTabs">
       <button data-sub="s-mode" aria-pressed="true">模式设置</button>
@@ -549,7 +571,7 @@
         <div class="sub-card stack-sm">
           <div class="card-title">DNS 解析诊断</div>
           <div class="row">
-            <input id="diagDnsDomain" type="text" placeholder="输入域名（如 www.google.com / baidu.com）" />
+            <input id="diagDnsDomain" type="text" placeholder="输入域名，如 www.google.com" />
             <button class="oc-btn oc-btn-blue sm" id="btnDiagDns">测试解析</button>
           </div>
           <div id="diagDnsResult" hidden></div>
@@ -568,7 +590,7 @@
     </div>
   </section>
 
-  <!-- ==================== 4. 覆写设置 (1:1 config-overwrite.lua) ==================== -->
+  <!-- ==================== 4. 覆写设置 ==================== -->
   <section id="tab-overwrite" class="panel stack" hidden>
     <div class="oc-subnav" id="owSubTabs">
       <button data-sub="o-general" aria-pressed="true">常规设置</button>
@@ -599,7 +621,7 @@
             <option value="http://captive.apple.com/generate_204"></option>
           </datalist>
         </label>
-        <label class="field">GitHub 地址加速代理（加速远程规则集与 GitHub 订阅，留空停用）
+        <label class="field">GitHub 加速代理（加速远程规则集与订阅，留空停用）
           <input id="owGhProxy" type="text" list="ghProxyPresets" placeholder="留空停用，如 https://ghfast.top/" />
           <datalist id="ghProxyPresets">
             <option value="https://ghfast.top/"></option>
@@ -660,7 +682,7 @@
       </div>
 
       <label class="field">自定义前置 Clash 规则（TYPE,VALUE,TARGET[,no-resolve]）
-        <textarea id="ruleCustomText" rows="6" placeholder="DOMAIN-SUFFIX,openai.com,Proxies&#10;GEOSITE,youtube,Proxies&#10;GEOIP,CN,DIRECT,no-resolve"></textarea>
+        <textarea id="ruleCustomText" rows="6" placeholder="DOMAIN-SUFFIX,openai.com,PROXY&#10;GEOSITE,youtube,PROXY&#10;GEOIP,CN,DIRECT,no-resolve"></textarea>
       </label>
 
       <div class="sub-card stack-sm">
@@ -678,12 +700,46 @@
     </div>
   </section>
 
-  <!-- ==================== 5. 配置订阅 (1:1 config-subscribe) ==================== -->
+  <!-- ==================== 5. 配置订阅 ==================== -->
   <section id="tab-subscribe" class="panel stack" hidden>
     <div class="sub-card stack">
-      <div class="card-title">编辑配置文件订阅信息（支持 Clash YAML · sing-box JSON · Base64 · 分享链接）</div>
+      <div class="row between fwrap">
+        <div class="row fwrap" style="gap:8px">
+          <strong style="font-size:14px">已导入订阅</strong>
+          <span id="subsCountBadge" class="badge blue">0</span>
+          <span id="subsActiveHint" class="badge green" hidden></span>
+        </div>
+        <div class="row fwrap">
+          <button class="oc-btn sm" id="btnActivateAllSubs" hidden>全部合并使用</button>
+          <button class="oc-btn oc-btn-soft sm" id="btnRefreshAllSubs">全部更新</button>
+          <button class="oc-btn oc-btn-blue sm" id="btnToggleAddSub">+ 添加新订阅</button>
+        </div>
+      </div>
+      <div id="subsCardList" class="sub-cards-grid"></div>
+    </div>
+
+    <div id="subEditPanel" class="sub-card stack" hidden>
+      <div class="row between"><strong id="seTitleHead">编辑订阅配置</strong><button class="oc-btn sm" id="btnCancelSubEdit">取消</button></div>
       <div class="grid2">
-        <label class="field">配置文件名（用于区分不同订阅）<input id="subTitle" type="text" placeholder="config" maxlength="40" /></label>
+        <label class="field">订阅名称<input id="seTitle" type="text" maxlength="40" /></label>
+        <label class="field">User-Agent<input id="seUA" type="text" placeholder="留空使用默认 clash-verge/v2.4.5" /></label>
+      </div>
+      <label class="field">更换订阅地址（可选，留空保留原地址）<input id="seUrl" type="text" placeholder="https://...（仅修改时填写）" autocomplete="off" spellcheck="false" /></label>
+      <div class="grid2">
+        <label class="field">筛选节点正则（下次更新生效）<input id="seIncFilter" type="text" placeholder="留空保留全部" /></label>
+        <label class="field">排除节点正则（下次更新生效）<input id="seExcFilter" type="text" placeholder="如 到期|流量|套餐|官网" /></label>
+      </div>
+      <label class="field">自定义请求头（每行 Header-Name: value）<textarea id="seHeaders" rows="2"></textarea></label>
+      <div class="row"><button class="oc-btn oc-btn-apply sm" id="btnSaveSubEdit">保存修改</button></div>
+    </div>
+
+    <div id="subAddCard" class="sub-card stack">
+      <div class="card-title">
+        <span>添加新订阅（支持 Clash YAML · sing-box JSON · Base64 · 分享链接）</span>
+        <button class="oc-btn sm" id="btnCloseAddSub" hidden>收起</button>
+      </div>
+      <div class="grid2">
+        <label class="field">订阅名称（用于区分不同订阅）<input id="subTitle" type="text" placeholder="如 主力订阅" maxlength="40" /></label>
         <label class="field">User-Agent（用于下载订阅）
           <div class="row">
             <select id="subUA">
@@ -728,27 +784,6 @@
       <div id="subPreviewBox" class="panel stack-sm" hidden></div>
     </div>
 
-    <div id="subEditPanel" class="sub-card stack" hidden>
-      <div class="row between"><strong id="seTitleHead">编辑订阅配置</strong><button class="oc-btn sm" id="btnCancelSubEdit">取消</button></div>
-      <div class="grid2">
-        <label class="field">配置文件名<input id="seTitle" type="text" maxlength="40" /></label>
-        <label class="field">User-Agent<input id="seUA" type="text" placeholder="留空使用默认 clash-verge/v2.4.5" /></label>
-      </div>
-      <div class="grid2">
-        <label class="field">筛选节点正则（下次更新生效）<input id="seIncFilter" type="text" placeholder="留空保留全部" /></label>
-        <label class="field">排除节点正则（下次更新生效）<input id="seExcFilter" type="text" placeholder="如 到期|流量|套餐|官网" /></label>
-      </div>
-      <label class="field">自定义请求头（每行 Header-Name: value）<textarea id="seHeaders" rows="2"></textarea></label>
-      <div class="row"><button class="oc-btn oc-btn-apply sm" id="btnSaveSubEdit">保存修改</button></div>
-    </div>
-
-    <div class="table-wrap">
-      <table>
-        <thead><tr><th>配置文件名</th><th>节点数</th><th>流量与到期</th><th>自动更新</th><th>跳过自签名校验</th><th>操作</th></tr></thead>
-        <tbody id="subsTbody"></tbody>
-      </table>
-    </div>
-
     <details class="sub-card">
       <summary style="cursor:pointer;font-weight:700;font-size:12.5px">AnyTLS 批量叶证书指纹绑定</summary>
       <div class="stack-sm" style="margin-top:8px">
@@ -761,7 +796,7 @@
     </details>
   </section>
 
-  <!-- ==================== 6. 配置管理 (1:1 config) ==================== -->
+  <!-- ==================== 6. 配置管理 ==================== -->
   <section id="tab-config" class="panel stack" hidden>
     <div class="row between fwrap">
       <div class="row fwrap">
@@ -779,7 +814,7 @@
     <textarea id="cfgRawEditor" rows="16" spellcheck="false" placeholder="点击「读取当前配置」载入 JSON..."></textarea>
   </section>
 
-  <!-- ==================== 7. 运行日志 (1:1 log) ==================== -->
+  <!-- ==================== 7. 运行日志 ==================== -->
   <section id="tab-logs" class="panel stack" hidden>
     <div class="row between fwrap">
       <div class="oc-radio" id="logLevelSeg" style="max-width:360px">
@@ -808,7 +843,7 @@
     </div>
   </section>
   <footer class="row between fwrap" style="margin-top:14px;padding:8px 4px;border-top:1px solid var(--border-light)">
-    <small>ZTEClash · Pure Rust 零 GC 引擎 · MIT License by <a href="https://github.com/longwudf" target="_blank" rel="noopener noreferrer" style="color:var(--primary-color);text-decoration:none;font-weight:650">longwudf</a></small>
+    <small>ZTEClash · Pure Rust 零 GC 引擎 · GNU GPL v3.0 by <a href="https://github.com/longwudf" target="_blank" rel="noopener noreferrer" style="color:var(--primary-color);text-decoration:none;font-weight:650">longwudf</a></small>
     <div class="row fwrap">
       <a href="https://github.com/longwudf/zteplus-plugin-zteclash" target="_blank" rel="noopener noreferrer" style="color:var(--primary-color);font-size:12px;text-decoration:none;font-weight:650">ZTEClash 仓库 / 文档</a>
       <small>·</small>

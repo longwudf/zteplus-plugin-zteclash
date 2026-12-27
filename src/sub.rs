@@ -14,16 +14,104 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ProxyProviderSpec {
+    pub name: String,
+    pub url: String,
+    pub filter: Option<String>,
+    pub exclude_filter: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ParsedBundle {
     pub nodes: Vec<Node>,
     pub groups: Vec<ProxyGroupConfig>,
     pub rules: Vec<CustomRule>,
     pub providers: Vec<RuleProviderConfig>,
+    pub proxy_providers: Vec<ProxyProviderSpec>,
     pub fake_ip_filter: Vec<String>,
     pub hosts: HashMap<String, String>,
     pub skipped: usize,
     pub format: String,
     pub usage: SubscriptionUsage,
+}
+
+/// Download and expand external Clash `proxy-providers` into `bundle.nodes` and `group.proxies`.
+pub async fn expand_proxy_providers(
+    bundle: &mut ParsedBundle,
+    opts: &DownloadOptions,
+    github_proxy: &str,
+    upstream_dns: SocketAddr,
+    via_proxy: Option<&dyn Outbound>,
+) {
+    if bundle.proxy_providers.is_empty() {
+        return;
+    }
+    let specs = bundle.proxy_providers.clone();
+    let mut seen_names: HashSet<String> = bundle.nodes.iter().map(|n| n.name.clone()).collect();
+    let mut provider_nodes: HashMap<String, Vec<String>> = HashMap::new();
+
+    for spec in specs.into_iter().take(16) {
+        let eff_url = apply_github_proxy(&spec.url, github_proxy);
+        let Ok((raw, _)) = fetch_https(&eff_url, opts, upstream_dns, via_proxy).await else {
+            continue;
+        };
+        let Ok(sub_bundle) = parse_subscription_content(&raw) else {
+            continue;
+        };
+        let (filtered, _) = filter_nodes_by_regex(
+            sub_bundle.nodes,
+            spec.filter.as_deref().unwrap_or(""),
+            spec.exclude_filter.as_deref().unwrap_or(""),
+        );
+        let mut names_for_provider = Vec::with_capacity(filtered.len());
+        for node in filtered {
+            if bundle.nodes.len() >= 512 {
+                break;
+            }
+            names_for_provider.push(node.name.clone());
+            if seen_names.insert(node.name.clone()) {
+                bundle.nodes.push(node);
+            }
+        }
+        provider_nodes.insert(spec.name, names_for_provider);
+    }
+
+    // Expand `use: [provider_name]` on every proxy group (respecting group filter/exclude-filter)
+    for g in &mut bundle.groups {
+        if g.use_providers.is_empty() {
+            continue;
+        }
+        let re_inc = g
+            .filter
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|p| regex_lite::Regex::new(p.trim()).ok());
+        let re_exc = g
+            .exclude_filter
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|p| regex_lite::Regex::new(p.trim()).ok());
+        let mut existing: HashSet<String> = g.proxies.iter().cloned().collect();
+        for pname in &g.use_providers {
+            if let Some(names) = provider_nodes.get(pname) {
+                for n in names {
+                    if let Some(ref r) = re_inc {
+                        if !r.is_match(n) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref r) = re_exc {
+                        if r.is_match(n) {
+                            continue;
+                        }
+                    }
+                    if existing.insert(n.clone()) {
+                        g.proxies.push(n.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn apply_github_proxy(url: &str, proxy_prefix: &str) -> String {
@@ -84,13 +172,13 @@ pub async fn fetch_https(
 
         let stream: BoxStream = if let Some(proxy) = via_proxy {
             let target = TargetAddr::Domain(host.clone(), port);
-            tokio::time::timeout(Duration::from_secs(12), proxy.dial_tcp(&target))
+            tokio::time::timeout(Duration::from_secs(15), proxy.dial_tcp(&target))
                 .await
                 .map_err(|_| "经代理连接订阅服务器超时".to_string())?
                 .map_err(|e| format!("经代理连接订阅失败: {e}"))?
         } else {
             let (tcp, _) = tokio::time::timeout(
-                Duration::from_secs(10),
+                Duration::from_secs(12),
                 dial_tcp_resolved(&host, port, upstream_dns, &opts.family, true),
             )
             .await
@@ -100,7 +188,7 @@ pub async fn fetch_https(
         };
 
         let mut tls = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(12),
             wrap_tls(stream, &host, &["http/1.1".to_string()], None, false),
         )
         .await
@@ -142,8 +230,34 @@ pub async fn fetch_https(
 
         let mut raw = Vec::with_capacity(16384);
         let mut chunk = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut status_code: u16 = 0;
+        let mut location: Option<String> = None;
+        let mut usage = SubscriptionUsage::default();
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        let mut decoded_body: Option<Vec<u8>> = None;
+
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(12), tls.read(&mut chunk))
+            if let Some(pos) = header_end {
+                if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                    break;
+                }
+                let body_raw = &raw[pos + 4..];
+                if is_chunked {
+                    if let Some(b) = decode_chunked_if_complete(body_raw) {
+                        decoded_body = Some(b);
+                        break;
+                    }
+                } else if let Some(clen) = content_length {
+                    if body_raw.len() >= clen {
+                        decoded_body = Some(body_raw[..clen].to_vec());
+                        break;
+                    }
+                }
+            }
+
+            let n = tokio::time::timeout(Duration::from_secs(28), tls.read(&mut chunk))
                 .await
                 .map_err(|_| "读取订阅内容超时".to_string())?
                 .map_err(|e| format!("读取订阅失败: {e}"))?;
@@ -154,37 +268,43 @@ pub async fn fetch_https(
                 return Err("订阅响应超过 2 MiB 上限".into());
             }
             raw.extend_from_slice(&chunk[..n]);
-        }
 
-        let pos = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or("订阅 HTTP 响应头无效")?;
-        let hdr_str = std::str::from_utf8(&raw[..pos]).map_err(|_| "HTTP 响应头编码错误")?;
-        let mut lines = hdr_str.lines();
-        let status_line = lines.next().unwrap_or("");
-        let status_code: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        let mut location = None;
-        let mut usage = SubscriptionUsage::default();
-        let mut is_chunked = false;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let kl = k.trim().to_ascii_lowercase();
-                let val = v.trim();
-                if kl == "location" {
-                    location = Some(val.to_string());
-                } else if kl == "subscription-userinfo" {
-                    usage = parse_userinfo(val);
-                } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                    is_chunked = true;
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    let hdr_str =
+                        std::str::from_utf8(&raw[..pos]).map_err(|_| "HTTP 响应头编码错误")?;
+                    let mut lines = hdr_str.lines();
+                    let status_line = lines.next().unwrap_or("");
+                    status_code = status_line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let val = v.trim();
+                            if kl == "location" {
+                                location = Some(val.to_string());
+                            } else if kl == "subscription-userinfo" {
+                                usage = parse_userinfo(val);
+                            } else if kl == "transfer-encoding"
+                                && val.to_ascii_lowercase().contains("chunked")
+                            {
+                                is_chunked = true;
+                            } else if kl == "content-length" {
+                                content_length = val.parse::<usize>().ok();
+                            }
+                        }
+                    }
+                } else if raw.len() > 32768 {
+                    return Err("订阅 HTTP 响应头过大".into());
                 }
             }
         }
+
+        let pos = header_end.ok_or("订阅 HTTP 响应头无效")?;
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = location {
@@ -202,11 +322,15 @@ pub async fn fetch_https(
             return Err(format!("订阅返回 HTTP {status_code}（{where_s}）"));
         }
 
-        let body_raw = &raw[pos + 4..];
-        let body = if is_chunked {
-            decode_chunked(body_raw)
+        let body = if let Some(b) = decoded_body {
+            b
         } else {
-            body_raw.to_vec()
+            let body_raw = &raw[pos + 4..];
+            if is_chunked {
+                decode_chunked(body_raw)
+            } else {
+                body_raw.to_vec()
+            }
         };
         if body.len() > MAX_SOURCE_BYTES {
             return Err("订阅正文超过 2 MiB 上限".into());
@@ -214,6 +338,39 @@ pub async fn fetch_https(
         return Ok((body, usage));
     }
     Err("订阅 HTTPS 跳转次数过多".into())
+}
+
+/// Decode HTTP/1.1 chunked body only when the terminal `0\r\n` chunk has fully arrived.
+fn decode_chunked_if_complete(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    loop {
+        let crlf = raw.get(pos..)?.windows(2).position(|w| w == b"\r\n")?;
+        let len_str = std::str::from_utf8(&raw[pos..pos + crlf])
+            .ok()?
+            .split(';')
+            .next()?
+            .trim();
+        let clen = usize::from_str_radix(len_str, 16).ok()?;
+        pos += crlf + 2;
+        if clen == 0 {
+            // Wait for trailing CRLF (or end of trailer headers `\r\n\r\n`)
+            let tail = raw.get(pos..)?;
+            if tail.starts_with(b"\r\n") || tail.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(out);
+            }
+            return None;
+        }
+        if pos + clen + 2 > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + clen]);
+        pos += clen;
+        if &raw[pos..pos + 2] != b"\r\n" {
+            return None;
+        }
+        pos += 2;
+    }
 }
 
 fn decode_chunked(raw: &[u8]) -> Vec<u8> {
@@ -321,10 +478,13 @@ pub fn parse_subscription_content(raw: &[u8]) -> Result<ParsedBundle, String> {
         }
     }
 
-    // 2. Try Clash / Mihomo YAML
-    if trimmed.contains("proxies:") || trimmed.contains("proxy-groups:") {
+    // 2. Try Clash / Mihomo YAML (including configs with proxy-providers only)
+    if trimmed.contains("proxies:")
+        || trimmed.contains("proxy-groups:")
+        || trimmed.contains("proxy-providers:")
+    {
         if let Ok(bundle) = parse_clash_yaml(trimmed) {
-            if !bundle.nodes.is_empty() {
+            if !bundle.nodes.is_empty() || !bundle.proxy_providers.is_empty() {
                 return Ok(bundle);
             }
         }
@@ -377,6 +537,7 @@ fn contains_share_scheme(s: &str) -> bool {
         "hy2://",
         "tuic://",
         "anytls://",
+        "snell://",
         "socks5://",
         "http://",
         "https://",
@@ -460,7 +621,18 @@ fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let include_all = val_bool(g, "include-all") || val_bool(g, "include-all-proxies");
+            let use_providers: Vec<String> = g
+                .get("use")
+                .and_then(|v| v.as_sequence())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let include_all = val_bool(g, "include-all")
+                || val_bool(g, "include-all-proxies")
+                || val_bool(g, "include-all-providers");
             let filter = val_str(g, "filter");
             let exclude_filter = val_str(g, "exclude-filter");
             let url = val_str(g, "url")
@@ -485,6 +657,7 @@ fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
                 name,
                 kind,
                 proxies,
+                use_providers,
                 include_all,
                 source_id: None,
                 filter,
@@ -495,7 +668,24 @@ fn parse_clash_yaml(text: &str) -> Result<ParsedBundle, String> {
                 lazy,
                 strategy,
                 selected: None,
+                managed_active_sub: false,
             });
+        }
+    }
+
+    // Parse proxy-providers (external HTTP node lists, expanded during import/refresh)
+    if let Some(pp) = doc.get("proxy-providers").and_then(|v| v.as_mapping()) {
+        for (k, v) in pp.iter().take(16) {
+            if let (Some(name), Some(url)) = (k.as_str(), val_str(v, "url")) {
+                if url.starts_with("https://") {
+                    bundle.proxy_providers.push(ProxyProviderSpec {
+                        name: name.to_string(),
+                        url,
+                        filter: val_str(v, "filter"),
+                        exclude_filter: val_str(v, "exclude-filter"),
+                    });
+                }
+            }
         }
     }
 
@@ -607,13 +797,20 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         "anytls" => "anytls",
         "hysteria2" | "hy2" => "hysteria2",
         "tuic" => "tuic",
+        "snell" => "snell",
         "socks5" => "socks5",
         "http" => "http",
         _ => return None,
     }
     .to_string();
     let server = validate_server(&val_str(v, "server")?)?;
-    let port = val_u16(v, "port")?;
+    let ports_spec = val_str(v, "ports");
+    let mut port = val_u16(v, "port").unwrap_or(0);
+    if port == 0 && kind == "hysteria2" {
+        if let Some(ref ps) = ports_spec {
+            port = crate::outbound::quic::pick_hop_port(Some(ps.as_str()), 0);
+        }
+    }
     if name.is_empty() || name.len() > 180 || port == 0 {
         return None;
     }
@@ -624,7 +821,15 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         server,
         port,
         uuid: val_str(v, "uuid"),
-        password: val_str(v, "password").or_else(|| val_str(v, "token")),
+        password: val_str(v, "password")
+            .or_else(|| val_str(v, "psk"))
+            .or_else(|| val_str(v, "auth"))
+            .or_else(|| val_str(v, "token")),
+        snell_version: if kind == "snell" {
+            v.get("version").and_then(|x| x.as_u64()).map(|n| n as u8)
+        } else {
+            None
+        },
         username: val_str(v, "username"),
         cipher: val_str(v, "cipher"),
         alter_id: val_u16(v, "alterId"),
@@ -639,7 +844,7 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
         network: val_str(v, "network"),
         obfs: val_str(v, "obfs"),
         obfs_password: val_str(v, "obfs-password"),
-        ports: val_str(v, "ports"),
+        ports: ports_spec,
         hop_interval: v.get("hop-interval").and_then(|x| x.as_u64()).map(|x| x as u32),
         up_mbps: parse_mbps(v.get("up")),
         down_mbps: parse_mbps(v.get("down")),
@@ -672,8 +877,24 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
             }
         }
     }
+    if let Some(ws_hdrs) = v.get("ws-headers").and_then(|x| x.as_mapping()) {
+        for (k, val) in ws_hdrs {
+            if let (Some(ks), Some(vs)) = (k.as_str(), val.as_str()) {
+                if ks.eq_ignore_ascii_case("host") && n.ws_host.is_none() {
+                    n.ws_host = Some(vs.to_string());
+                }
+                n.headers.entry(ks.to_string()).or_insert_with(|| vs.to_string());
+            }
+        }
+    }
     if let Some(ws) = v.get("ws-opts") {
         n.ws_path = val_str(ws, "path");
+        n.ws_max_early_data = ws
+            .get("max-early-data")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32);
+        n.ws_early_data_header = val_str(ws, "early-data-header-name");
+        n.ws_v2ray_http_upgrade = val_bool(ws, "v2ray-http-upgrade");
         if let Some(hdrs) = ws.get("headers").and_then(|x| x.as_mapping()) {
             for (k, val) in hdrs {
                 if let (Some(ks), Some(vs)) = (k.as_str(), val.as_str()) {
@@ -696,12 +917,73 @@ fn parse_clash_proxy(v: &serde_yaml_ng::Value) -> Option<Node> {
     if let Some(ro) = v.get("reality-opts") {
         n.reality_public_key = val_str(ro, "public-key");
         n.reality_short_id = val_str(ro, "short-id");
+        if n.reality_public_key.is_some() {
+            n.tls = true;
+        }
+    }
+    if let Some(ho) = v.get("http-opts") {
+        n.http_method = val_str(ho, "method");
+        if let Some(p) = ho.get("path") {
+            n.ws_path = p
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| p.as_sequence().and_then(|a| a.first()).and_then(|x| x.as_str()).map(|s| s.to_string()));
+        }
+        if let Some(hdrs) = ho.get("headers").and_then(|x| x.as_mapping()) {
+            for (k, val) in hdrs {
+                if let Some(ks) = k.as_str() {
+                    let vs = val
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| val.as_sequence().and_then(|a| a.first()).and_then(|x| x.as_str()).map(|s| s.to_string()));
+                    if let Some(vs) = vs {
+                        if ks.eq_ignore_ascii_case("host") {
+                            n.ws_host = Some(vs.clone());
+                        }
+                        n.headers.insert(ks.to_string(), vs);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(h2) = v.get("h2-opts") {
+        if let Some(p) = val_str(h2, "path") {
+            n.ws_path = Some(p);
+        }
+        if let Some(h) = h2.get("host") {
+            n.ws_host = h
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| h.as_sequence().and_then(|a| a.first()).and_then(|x| x.as_str()).map(|s| s.to_string()));
+        }
+    }
+    if let Some(sto) = v.get("shadow-tls-opts") {
+        n.shadow_tls_host = val_str(sto, "host");
+        n.shadow_tls_password = val_str(sto, "password");
+        n.shadow_tls_version = sto.get("version").and_then(|x| x.as_u64()).map(|x| x as u8);
+    }
+    if let Some(oo) = v.get("obfs-opts") {
+        let mode = val_str(oo, "mode");
+        if mode.as_deref() == Some("shadow-tls") {
+            n.shadow_tls_host = val_str(oo, "host");
+            n.shadow_tls_password = val_str(oo, "password");
+            n.shadow_tls_version = oo.get("version").and_then(|x| x.as_u64()).map(|x| x as u8);
+        } else {
+            n.plugin_mode = mode;
+            n.plugin_host = val_str(oo, "host");
+        }
     }
     if let Some(po) = v.get("plugin-opts") {
-        n.plugin_mode = val_str(po, "mode");
-        n.plugin_host = val_str(po, "host");
-        n.plugin_path = val_str(po, "path");
-        n.plugin_tls = val_bool(po, "tls");
+        if n.plugin.as_deref() == Some("shadow-tls") {
+            n.shadow_tls_host = val_str(po, "host");
+            n.shadow_tls_password = val_str(po, "password");
+            n.shadow_tls_version = po.get("version").and_then(|x| x.as_u64()).map(|x| x as u8);
+        } else {
+            n.plugin_mode = val_str(po, "mode");
+            n.plugin_host = val_str(po, "host");
+            n.plugin_path = val_str(po, "path");
+            n.plugin_tls = val_bool(po, "tls");
+        }
     }
     Some(n)
 }
@@ -711,9 +993,26 @@ fn parse_mbps(v: Option<&serde_yaml_ng::Value>) -> Option<u32> {
     if let Some(n) = x.as_u64() {
         return Some(n as u32);
     }
-    let s = x.as_str()?;
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    let s = x.as_str()?.trim();
+    let lower = s.to_ascii_lowercase();
+    let num_str: String = lower
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let val: f64 = num_str.parse().ok()?;
+    let unit = lower[num_str.len()..].trim();
+    let mbps = if unit.starts_with("gbps") || unit.starts_with("gb") || unit == "g" {
+        val * 1000.0
+    } else if unit.starts_with("kbps") || unit.starts_with("kb") || unit == "k" {
+        (val / 1000.0).max(1.0)
+    } else {
+        val
+    };
+    if mbps <= 0.0 {
+        None
+    } else {
+        Some(mbps.round().min(100_000.0) as u32)
+    }
 }
 
 fn parse_singbox_json(doc: &serde_json::Value) -> Result<ParsedBundle, String> {
@@ -794,17 +1093,62 @@ fn parse_singbox_json(doc: &serde_json::Value) -> Result<ParsedBundle, String> {
                 }
             }
         }
-        let tr = ob.get("transport");
-        let network = tr
-            .and_then(|t| t.get("type"))
+        let utls_fp = tls_obj
+            .and_then(|t| t.get("utls"))
+            .and_then(|u| u.get("fingerprint"))
             .and_then(|s| s.as_str())
             .map(|s| s.to_string());
+        let reality_obj = tls_obj.and_then(|t| t.get("reality"));
+        let reality_pk = reality_obj
+            .and_then(|r| r.get("public_key"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        let reality_sid = reality_obj
+            .and_then(|r| r.get("short_id"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        let tr = ob.get("transport");
+        let raw_net = tr
+            .and_then(|t| t.get("type"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_ascii_lowercase());
+        let is_httpupgrade = raw_net.as_deref() == Some("httpupgrade");
+        let network = if is_httpupgrade {
+            Some("ws".to_string())
+        } else {
+            raw_net
+        };
         let ws_path = tr
             .and_then(|t| t.get("path"))
             .and_then(|s| s.as_str())
             .map(|s| s.to_string());
+        let ws_host = tr
+            .and_then(|t| t.get("host").and_then(|s| s.as_str()))
+            .or_else(|| {
+                tr.and_then(|t| t.get("headers"))
+                    .and_then(|h| h.get("Host").or_else(|| h.get("host")))
+                    .and_then(|s| s.as_str())
+            })
+            .map(|s| s.to_string());
+        let ws_max_ed = tr
+            .and_then(|t| t.get("max_early_data"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let ws_ed_hdr = tr
+            .and_then(|t| t.get("early_data_header_name"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
         let grpc_svc = tr
             .and_then(|t| t.get("service_name"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        let obfs_obj = ob.get("obfs");
+        let obfs = obfs_obj
+            .and_then(|o| o.get("type"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        let obfs_pw = obfs_obj
+            .and_then(|o| o.get("password"))
             .and_then(|s| s.as_str())
             .map(|s| s.to_string());
 
@@ -821,13 +1165,23 @@ fn parse_singbox_json(doc: &serde_json::Value) -> Result<ParsedBundle, String> {
                 .or_else(|| ob.get("security"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
-            tls: tls_enabled,
+            tls: tls_enabled || reality_pk.is_some(),
             sni,
             fingerprint: fp,
+            client_fingerprint: utls_fp,
+            flow: ob.get("flow").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            reality_public_key: reality_pk,
+            reality_short_id: reality_sid,
             skip_cert_verify_requested: skip_req,
             network,
             ws_path,
+            ws_host,
+            ws_max_early_data: ws_max_ed,
+            ws_early_data_header: ws_ed_hdr,
+            ws_v2ray_http_upgrade: is_httpupgrade,
             grpc_service_name: grpc_svc,
+            obfs,
+            obfs_password: obfs_pw,
             up_mbps: ob.get("up_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
             down_mbps: ob.get("down_mbps").and_then(|v| v.as_u64()).map(|n| n as u32),
             ..Default::default()
@@ -888,6 +1242,18 @@ fn parse_one_link(link: &str) -> Option<Node> {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("vmess-{server}:{port}"));
+        let net_raw = v.get("net").and_then(|x| x.as_str()).map(|s| s.to_ascii_lowercase());
+        let is_http_type = v.get("type").and_then(|x| x.as_str()).map(|s| s.eq_ignore_ascii_case("http")).unwrap_or(false);
+        let network = if is_http_type && (net_raw.is_none() || net_raw.as_deref() == Some("tcp")) {
+            Some("http".to_string())
+        } else {
+            net_raw
+        };
+        let alpn: Vec<String> = v
+            .get("alpn")
+            .and_then(|x| x.as_str())
+            .map(|s| s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
         return Some(Node {
             name,
             kind: "vmess".into(),
@@ -895,9 +1261,12 @@ fn parse_one_link(link: &str) -> Option<Node> {
             port,
             uuid: v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
             cipher: v.get("scy").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            alter_id: v.get("aid").and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).map(|x| x as u16),
             tls: v.get("tls").and_then(|x| x.as_str()) == Some("tls"),
             sni: v.get("sni").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
-            network: v.get("net").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            client_fingerprint: v.get("fp").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            alpn,
+            network,
             ws_host: v.get("host").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
             ws_path: v.get("path").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
             ..Default::default()
@@ -906,7 +1275,7 @@ fn parse_one_link(link: &str) -> Option<Node> {
 
     if let Some(rest) = link.strip_prefix("ss://") {
         let (body, frag) = rest.split_once('#').map(|(a, b)| (a, Some(pct_decode(b)))).unwrap_or((rest, None));
-        let (main_part, _query) = body.split_once('?').unwrap_or((body, ""));
+        let (main_part, query) = body.split_once('?').unwrap_or((body, ""));
         let (method, password, server, port) = if let Some((userinfo, hostport)) = main_part.split_once('@') {
             let dec = try_base64_decode(userinfo)
                 .and_then(|b| String::from_utf8(b).ok())
@@ -922,7 +1291,7 @@ fn parse_one_link(link: &str) -> Option<Node> {
             (m.to_string(), p.to_string(), validate_server(h)?, po.parse::<u16>().ok()?)
         };
         let name = frag.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("ss-{server}:{port}"));
-        return Some(Node {
+        let mut node = Node {
             name,
             kind: "ss".into(),
             server,
@@ -930,7 +1299,40 @@ fn parse_one_link(link: &str) -> Option<Node> {
             cipher: Some(method),
             password: Some(password),
             ..Default::default()
-        });
+        };
+        // Parse SIP002 ?plugin=... (obfs-local / simple-obfs / v2ray-plugin / shadow-tls)
+        for pair in query.split('&') {
+            if let Some(raw_val) = pair.strip_prefix("plugin=") {
+                let decoded = pct_decode(raw_val);
+                let mut parts = decoded.split(';');
+                let pname = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+                let mut opts: HashMap<String, String> = HashMap::new();
+                for kv in parts {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        opts.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    } else if !kv.trim().is_empty() {
+                        opts.insert(kv.trim().to_ascii_lowercase(), "true".to_string());
+                    }
+                }
+                if pname.contains("obfs") {
+                    node.plugin = Some("obfs".into());
+                    node.plugin_mode = opts.get("obfs").or_else(|| opts.get("mode")).cloned();
+                    node.plugin_host = opts.get("obfs-host").or_else(|| opts.get("host")).cloned();
+                } else if pname.contains("v2ray-plugin") {
+                    node.plugin = Some("v2ray-plugin".into());
+                    node.plugin_mode = opts.get("mode").cloned().or_else(|| Some("websocket".into()));
+                    node.plugin_host = opts.get("host").cloned();
+                    node.plugin_path = opts.get("path").cloned();
+                    node.plugin_tls = opts.contains_key("tls");
+                } else if pname.contains("shadow-tls") {
+                    node.plugin = Some("shadow-tls".into());
+                    node.shadow_tls_host = opts.get("host").or_else(|| opts.get("sni")).cloned();
+                    node.shadow_tls_password = opts.get("password").or_else(|| opts.get("passwd")).cloned();
+                    node.shadow_tls_version = opts.get("version").and_then(|s| s.parse().ok());
+                }
+            }
+        }
+        return Some(node);
     }
 
     let u = url::Url::parse(link).ok()?;
@@ -941,6 +1343,7 @@ fn parse_one_link(link: &str) -> Option<Node> {
         "hysteria2" | "hy2" => "hysteria2",
         "tuic" => "tuic",
         "anytls" => "anytls",
+        "snell" => "snell",
         "socks5" | "socks" => "socks5",
         "http" | "https" => "http",
         _ => return None,
@@ -986,7 +1389,24 @@ fn parse_one_link(link: &str) -> Option<Node> {
         obfs: q.get("obfs").cloned(),
         obfs_password: q.get("obfs-password").cloned(),
         ports: q.get("mport").cloned(),
-        skip_cert_verify_requested: q.get("insecure").or_else(|| q.get("allowinsecure")).map(|v| v == "1" || v == "true").unwrap_or(false),
+        client_fingerprint: q.get("fp").cloned(),
+        flow: q.get("flow").cloned(),
+        reality_public_key: q.get("pbk").cloned(),
+        reality_short_id: q.get("sid").cloned(),
+        alpn: q
+            .get("alpn")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        skip_cert_verify_requested: q
+            .get("insecure")
+            .or_else(|| q.get("allowinsecure"))
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false),
         fingerprint: q
             .get("pinsha256")
             .or_else(|| q.get("pcs"))
@@ -999,7 +1419,19 @@ fn parse_one_link(link: &str) -> Option<Node> {
             n.uuid = Some(user);
             n.password = pass;
         }
-        "trojan" | "hysteria2" | "anytls" => n.password = Some(user),
+        "hysteria2" => {
+            n.password = Some(match pass {
+                Some(p) => format!("{user}:{p}"),
+                None => user,
+            });
+        }
+        "trojan" | "anytls" => n.password = Some(user),
+        "snell" => {
+            n.password = Some(user);
+            n.snell_version = q.get("version").and_then(|s| s.parse().ok());
+            n.plugin_mode = q.get("obfs").cloned();
+            n.plugin_host = q.get("obfs-host").cloned();
+        }
         "socks5" | "http" => {
             if !user.is_empty() {
                 n.username = Some(user);
@@ -1009,4 +1441,112 @@ fn parse_one_link(link: &str) -> Option<Node> {
         _ => {}
     }
     Some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_clash_proxy_providers_snell_shadowtls_and_http_h2_opts() {
+        let yaml = r#"
+proxy-providers:
+  airport-a:
+    type: http
+    url: https://example.com/sub.yaml
+    filter: "HK|JP"
+proxies:
+  - name: snell-v4
+    type: snell
+    server: 1.2.3.4
+    port: 443
+    psk: secret-psk
+    version: 4
+    obfs-opts:
+      mode: tls
+      host: bing.com
+  - name: ss-stls
+    type: ss
+    server: 1.2.3.5
+    port: 443
+    cipher: 2022-blake3-aes-128-gcm
+    password: AAAAAAAAAAAAAAAAAAAAAA==
+    plugin: shadow-tls
+    plugin-opts:
+      host: www.apple.com
+      password: stls-password
+      version: 3
+  - name: vmess-http
+    type: vmess
+    server: 1.2.3.6
+    port: 80
+    uuid: 11111111-2222-3333-4444-555555555555
+    alterId: 0
+    cipher: auto
+    network: http
+    http-opts:
+      method: GET
+      path:
+        - /video
+      headers:
+        Host:
+          - cdn.example.com
+  - name: hy2-ports-only
+    type: hysteria2
+    server: 1.2.3.7
+    ports: 20000-20010
+    password: pass
+    down: 1 Gbps
+proxy-groups:
+  - name: Proxy
+    type: select
+    use:
+      - airport-a
+"#;
+        let b = parse_subscription_content(yaml.as_bytes()).unwrap();
+        assert_eq!(b.proxy_providers.len(), 1);
+        assert_eq!(b.proxy_providers[0].name, "airport-a");
+        assert_eq!(b.groups[0].use_providers, vec!["airport-a".to_string()]);
+
+        let snell = b.nodes.iter().find(|n| n.name == "snell-v4").unwrap();
+        assert_eq!(snell.kind, "snell");
+        assert_eq!(snell.snell_version, Some(4));
+        assert_eq!(snell.plugin_mode.as_deref(), Some("tls"));
+
+        let stls = b.nodes.iter().find(|n| n.name == "ss-stls").unwrap();
+        assert_eq!(stls.shadow_tls_host.as_deref(), Some("www.apple.com"));
+        assert_eq!(stls.shadow_tls_password.as_deref(), Some("stls-password"));
+        assert_eq!(stls.shadow_tls_version, Some(3));
+
+        let vh = b.nodes.iter().find(|n| n.name == "vmess-http").unwrap();
+        assert_eq!(vh.http_method.as_deref(), Some("GET"));
+        assert_eq!(vh.ws_path.as_deref(), Some("/video"));
+        assert_eq!(vh.ws_host.as_deref(), Some("cdn.example.com"));
+
+        let hy2 = b.nodes.iter().find(|n| n.name == "hy2-ports-only").unwrap();
+        assert!((20000..=20010).contains(&hy2.port));
+        assert_eq!(hy2.down_mbps, Some(1000));
+    }
+
+    #[test]
+    fn parses_ss_sip002_plugin_and_snell_share_links() {
+        let links = "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:443?plugin=shadow-tls%3Bhost%3Dwww.bing.com%3Bpassword%3Dpw123%3Bversion%3D3#ss-stls-link\nsnell://mypsk@5.6.7.8:8443?version=4&obfs=http&obfs-host=bing.com#snell-link";
+        let b = parse_subscription_content(links.as_bytes()).unwrap();
+        assert_eq!(b.nodes.len(), 2);
+        assert_eq!(b.nodes[0].shadow_tls_host.as_deref(), Some("www.bing.com"));
+        assert_eq!(b.nodes[0].shadow_tls_password.as_deref(), Some("pw123"));
+        assert_eq!(b.nodes[0].shadow_tls_version, Some(3));
+        assert_eq!(b.nodes[1].kind, "snell");
+        assert_eq!(b.nodes[1].snell_version, Some(4));
+        assert_eq!(b.nodes[1].plugin_mode.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn decode_chunked_if_complete_stops_at_zero_chunk_under_keepalive() {
+        assert_eq!(decode_chunked_if_complete(b"5\r\nhello\r\n"), None);
+        assert_eq!(
+            decode_chunked_if_complete(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+            Some(b"hello world".to_vec())
+        );
+    }
 }

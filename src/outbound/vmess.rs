@@ -1,7 +1,7 @@
 use super::{DialContext, DialFuture, Outbound};
 use crate::config::Node;
 use crate::netutil::TargetAddr;
-use crate::transport::{apply_transport, BoxStream};
+use crate::transport::{dial_and_apply_transport, BoxStream};
 use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
 use aes::Aes128;
 use aes_gcm::aead::{Aead, Payload};
@@ -149,14 +149,7 @@ impl Outbound for VmessOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let base = self.ctx.dial_server(&self.node.server, self.node.port).await?;
-            let mut stream = apply_transport(
-                base,
-                &self.node,
-                self.ctx.pinned_sha256.as_deref(),
-                self.ctx.skip_verify,
-            )
-            .await?;
+            let mut stream = dial_and_apply_transport(&self.ctx, &self.node).await?;
 
             let (pkt, req_key, req_iv, resp_v) = {
                 let mut rng = rand::thread_rng();

@@ -7,7 +7,9 @@ mod inbound;
 mod netutil;
 mod outbound;
 mod quic_crypto;
+mod reality;
 mod rules;
+mod shadowtls;
 mod state;
 mod sub;
 mod telemetry;
@@ -44,7 +46,7 @@ async fn async_main() -> std::io::Result<()> {
 
     let roots_ok = tls::init_roots(&data_dir.to_string_lossy());
     eprintln!(
-        "ZTEClash v1.0.3 starting (host CA roots loaded: {roots_ok})"
+        "ZTEClash v1.0.4 starting (host CA roots loaded: {roots_ok})"
     );
 
     let lan_ip: IpAddr = std::env::var("RPKG_LAN_IP")

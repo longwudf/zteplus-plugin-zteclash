@@ -1,6 +1,7 @@
 pub mod anytls;
 pub mod quic;
 pub mod shadowsocks;
+pub mod snell;
 pub mod socks_http;
 pub mod trojan;
 pub mod vless;
@@ -60,6 +61,7 @@ pub fn build_outbound(node: Node, ctx: DialContext) -> Result<Arc<dyn Outbound>,
         "anytls" => Ok(Arc::new(anytls::AnyTlsOutbound::new(node, ctx))),
         "hysteria2" => Ok(Arc::new(quic::Hysteria2Outbound::new(node, ctx))),
         "tuic" => Ok(Arc::new(quic::TuicOutbound::new(node, ctx)?)),
+        "snell" => Ok(Arc::new(snell::SnellOutbound::new(node, ctx)?)),
         other => Err(format!("不支持的协议类型: {other}")),
     }
 }
@@ -85,7 +87,7 @@ pub async fn probe_outbound(outbound: &dyn Outbound, test_url: &str) -> Result<P
 
     let target = TargetAddr::Domain(host.clone(), port);
     let started = Instant::now();
-    let stream = tokio::time::timeout(Duration::from_secs(8), outbound.dial_tcp(&target))
+    let stream = tokio::time::timeout(Duration::from_secs(10), outbound.dial_tcp(&target))
         .await
         .map_err(|_| "连接节点超时".to_string())?
         .map_err(|e| format!("连接节点失败 · {}", friendly_err(&e)))?;
@@ -93,7 +95,7 @@ pub async fn probe_outbound(outbound: &dyn Outbound, test_url: &str) -> Result<P
 
     let mut io_stream = if is_https {
         tokio::time::timeout(
-            Duration::from_secs(6),
+            Duration::from_secs(9),
             crate::transport::wrap_tls(stream, &host, &["http/1.1".to_string()], None, false),
         )
         .await

@@ -1,7 +1,7 @@
 use super::{DialContext, DialFuture, Outbound};
 use crate::config::Node;
 use crate::netutil::TargetAddr;
-use crate::transport::apply_transport;
+use crate::transport::dial_and_apply_transport;
 use sha2::{Digest, Sha224};
 use tokio::io::AsyncWriteExt;
 
@@ -35,14 +35,7 @@ impl Outbound for TrojanOutbound {
     }
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
-            let base = self.ctx.dial_server(&self.node.server, self.node.port).await?;
-            let mut stream = apply_transport(
-                base,
-                &self.node,
-                self.ctx.pinned_sha256.as_deref(),
-                self.ctx.skip_verify,
-            )
-            .await?;
+            let mut stream = dial_and_apply_transport(&self.ctx, &self.node).await?;
 
             // Trojan header: hex(SHA224(password)) + CRLF + CMD(0x01=CONNECT) + SOCKS5_ADDR + CRLF
             let addr = target.to_socks5_bytes();

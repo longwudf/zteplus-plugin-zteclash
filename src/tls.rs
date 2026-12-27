@@ -292,6 +292,78 @@ pub fn build_tls_config(
     Ok(Arc::new(cfg))
 }
 
+/// Verify a server certificate chain and optional TLS 1.3 CertificateVerify signature
+/// using the exact same trust policy (`pinned_sha256` / `skip_verify` / WebPKI root store)
+/// as `build_tls_config`.
+pub fn verify_tls13_server_cert(
+    certs_der: &[Vec<u8>],
+    sni: &str,
+    pinned_sha256: Option<&str>,
+    skip_verify: bool,
+    sig_scheme: u16,
+    sig_bytes: &[u8],
+    verify_message: &[u8],
+) -> Result<(), String> {
+    if certs_der.is_empty() {
+        return Err("服务端未提供证书".into());
+    }
+    let provider = crypto_provider();
+    let end_entity = CertificateDer::from(certs_der[0].as_slice());
+    let intermediates: Vec<CertificateDer<'_>> = certs_der[1..]
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
+    let server_name =
+        ServerName::try_from(sni.to_string()).map_err(|_| "invalid TLS SNI".to_string())?;
+    let now = UnixTime::now();
+
+    if let Some(fp) = pinned_sha256 {
+        let norm = normalize_fingerprint(fp)?;
+        let got = sha256_hex(end_entity.as_ref());
+        if got != norm {
+            return Err("certificate fingerprints do not match".into());
+        }
+    } else if !skip_verify {
+        let verifier =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(root_store(), provider.clone())
+                .build()
+                .map_err(|e| format!("TLS verifier init failed: {e}"))?;
+        verifier
+            .verify_server_cert(&end_entity, &intermediates, &server_name, &[], now)
+            .map_err(|e| format!("{e}"))?;
+    }
+
+    verify_tls13_handshake_sig(&certs_der[0], sig_scheme, sig_bytes, verify_message)
+        .map_err(|e| format!("TLS CertificateVerify failed: {e}"))
+}
+
+/// Verify TLS 1.3 CertificateVerify signature against an arbitrary leaf cert (used by REALITY and browser-fingerprinted TLS 1.3).
+pub fn verify_tls13_handshake_sig(
+    leaf_der: &[u8],
+    sig_scheme: u16,
+    sig_bytes: &[u8],
+    verify_message: &[u8],
+) -> Result<(), String> {
+    let (_, cert) = X509Certificate::from_der(leaf_der)
+        .map_err(|e| format!("invalid leaf certificate DER: {e}"))?;
+    let pub_key = cert.public_key().subject_public_key.as_ref();
+    let scheme = SignatureScheme::from(sig_scheme);
+    let provider = crypto_provider();
+    let algs = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(s, _)| *s == scheme)
+        .map(|(_, list)| *list)
+        .ok_or_else(|| format!("unsupported TLS signature scheme 0x{sig_scheme:04x}"))?;
+    for alg in algs {
+        if alg.verify_signature(pub_key, verify_message, sig_bytes).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!("signature verification failed for scheme 0x{sig_scheme:04x}"))
+}
+
 pub fn build_quic_tls_config(
     alpn: &[&str],
     pinned_sha256: Option<&str>,

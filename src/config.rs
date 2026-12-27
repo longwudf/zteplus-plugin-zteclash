@@ -84,6 +84,14 @@ pub struct Node {
     pub ws_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_max_early_data: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_early_data_header: Option<String>,
+    #[serde(default)]
+    pub ws_v2ray_http_upgrade: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_method: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,6 +106,14 @@ pub struct Node {
     pub reality_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_short_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_tls_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_tls_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_tls_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +160,25 @@ impl Node {
             .unwrap_or(&self.server)
     }
 
+    /// Effective TLS SNI: explicit `servername`/`sni` (if valid DNS/IP), else `ws-opts.headers.Host` for WS/H2/HTTP, else `server`.
+    pub fn effective_tls_sni(&self) -> &str {
+        let is_valid_sni = |s: &str| {
+            !s.is_empty() && rustls::pki_types::ServerName::try_from(s).is_ok()
+        };
+        if let Some(s) = self.sni.as_deref().filter(|s| is_valid_sni(s)) {
+            return s;
+        }
+        if matches!(
+            self.network.as_deref(),
+            Some("ws") | Some("h2") | Some("http")
+        ) {
+            if let Some(h) = self.ws_host.as_deref().filter(|s| is_valid_sni(s)) {
+                return h;
+            }
+        }
+        &self.server
+    }
+
     pub fn supports_tls_pin(&self) -> bool {
         if self.reality_public_key.is_some() {
             return false;
@@ -153,6 +188,7 @@ impl Node {
             "anytls" | "trojan" | "hysteria2" | "tuic"
         ) || (matches!(self.kind.as_str(), "vless" | "vmess" | "socks5" | "http") && self.tls)
             || (self.kind == "ss" && self.plugin.as_deref() == Some("v2ray-plugin") && self.plugin_tls)
+            || self.shadow_tls_password.is_some()
     }
 
     pub fn pin_endpoint(&self) -> String {
@@ -196,10 +232,12 @@ pub struct SubscriptionUsage {
     pub expire: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionSource {
     pub id: String,
     pub title: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -224,6 +262,28 @@ pub struct SubscriptionSource {
     pub include_filter: String,
     #[serde(default)]
     pub exclude_filter: String,
+}
+
+impl Default for SubscriptionSource {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            enabled: true,
+            url: String::new(),
+            interval_hours: 0,
+            updated_at: 0,
+            options: DownloadOptions::default(),
+            usage: SubscriptionUsage::default(),
+            nodes: Vec::new(),
+            imported_groups: Vec::new(),
+            pins: HashMap::new(),
+            skip_verify: HashMap::new(),
+            allow_skip_verify: false,
+            include_filter: String::new(),
+            exclude_filter: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -251,6 +311,8 @@ pub struct ProxyGroupConfig {
     pub kind: GroupKind,
     #[serde(default)]
     pub proxies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub use_providers: Vec<String>,
     #[serde(default)]
     pub include_all: bool,
     /// When present, track only this subscription (including future refreshes).
@@ -272,6 +334,11 @@ pub struct ProxyGroupConfig {
     pub strategy: LoadBalanceStrategy,
     #[serde(default)]
     pub selected: Option<String>,
+    /// True only for the single auto-managed active-subscription UrlTest group.
+    /// User-created or user-edited groups always keep this false so subscription
+    /// switches never overwrite or clear custom preferred groups.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_active_sub: bool,
 }
 
 fn default_test_url() -> String {
@@ -525,6 +592,8 @@ pub struct AppConfig {
     pub mode: RunMode,
     #[serde(default = "default_global_group")]
     pub default_group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_source_id: Option<String>,
     #[serde(default)]
     pub sources: Vec<SubscriptionSource>,
     #[serde(default)]
@@ -572,6 +641,7 @@ impl Default for AppConfig {
             enabled: false,
             mode: RunMode::Rule,
             default_group: "PROXY".to_string(),
+            active_source_id: None,
             sources: Vec::new(),
             groups: vec![
                 ProxyGroupConfig {
@@ -634,6 +704,133 @@ impl AppConfig {
         } else {
             &self.default_group
         }
+    }
+
+    /// Switch the active subscription (`Some(id)` for a single subscription, `None` for all enabled).
+    /// Updates ONLY the dedicated auto-managed UrlTest group (`managed_active_sub == true`) and points
+    /// the default Select group to it, leaving all user-created / custom preferred groups 100% intact.
+    /// Returns the name of the active UrlTest group for background latency testing.
+    pub fn activate_source(&mut self, target_id: Option<&str>) -> Result<String, String> {
+        let target_clean = target_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(tid) = target_clean {
+            let Some(src) = self.sources.iter_mut().find(|s| s.id == tid) else {
+                return Err("找不到指定的订阅来源".into());
+            };
+            src.enabled = true;
+            self.active_source_id = Some(tid.to_string());
+        } else {
+            self.active_source_id = None;
+        }
+
+        self.ensure_default_groups();
+
+        // Only update the dedicated auto-managed active-subscription group.
+        // Never mutate or clear any user-created / user-edited UrlTest group!
+        let managed_idx = self.groups.iter().position(|g| g.managed_active_sub);
+
+        let auto_name = if let Some(idx) = managed_idx {
+            let g = &mut self.groups[idx];
+            g.source_id = target_clean.map(|s| s.to_string());
+            g.include_all = target_clean.is_none();
+            g.proxies.clear();
+            g.selected = None;
+            g.name.clone()
+        } else {
+            let base_name = "⚡ 当前订阅优选";
+            let name = if self.groups.iter().any(|g| g.name == base_name) {
+                "⚡ 订阅自动选优".to_string()
+            } else {
+                base_name.to_string()
+            };
+            let auto_group = ProxyGroupConfig {
+                name: name.clone(),
+                kind: GroupKind::UrlTest,
+                proxies: Vec::new(),
+                use_providers: Vec::new(),
+                include_all: target_clean.is_none(),
+                source_id: target_clean.map(|s| s.to_string()),
+                filter: None,
+                exclude_filter: None,
+                url: self.test_url.clone(),
+                interval: 300,
+                tolerance: 50,
+                lazy: false,
+                strategy: Default::default(),
+                selected: None,
+                managed_active_sub: true,
+            };
+            let insert_pos = usize::from(!self.groups.is_empty());
+            self.groups.insert(insert_pos, auto_group);
+            name
+        };
+
+        // Ensure default group (or first Select group) includes and selects the managed group
+        // without removing any user-created custom groups already present in sg.proxies.
+        let def_name = if self.default_group.is_empty() {
+            "PROXY".to_string()
+        } else {
+            self.default_group.clone()
+        };
+        let sel_idx = self
+            .groups
+            .iter()
+            .position(|g| g.name == def_name && g.kind == GroupKind::Select)
+            .or_else(|| self.groups.iter().position(|g| g.kind == GroupKind::Select));
+        if let Some(sidx) = sel_idx {
+            let sg = &mut self.groups[sidx];
+            if !sg.proxies.iter().any(|p| p == &auto_name) {
+                sg.proxies.insert(0, auto_name.clone());
+            }
+            sg.selected = Some(auto_name.clone());
+            self.default_group = sg.name.clone();
+        } else {
+            self.default_group = auto_name.clone();
+        }
+
+        Ok(auto_name)
+    }
+
+    /// Merge groups from a newly imported subscription without wiping existing custom groups.
+    pub fn merge_imported_groups(
+        &mut self,
+        imported: Vec<ProxyGroupConfig>,
+        is_first_source: bool,
+    ) {
+        if imported.is_empty() {
+            return;
+        }
+        let is_factory_only = self.groups.len() == 3
+            && self.groups[0].name == "PROXY"
+            && self.groups[1].name == "AUTO"
+            && self.groups[2].name == "FALLBACK"
+            && self.groups.iter().all(|g| {
+                !g.managed_active_sub && g.source_id.is_none() && g.filter.is_none()
+            });
+        if is_first_source && is_factory_only {
+            self.groups = imported;
+            if let Some(first) = self.groups.first() {
+                self.default_group = first.name.clone();
+            }
+            return;
+        }
+        for g in imported {
+            if !self.groups.iter().any(|existing| existing.name == g.name) {
+                self.groups.push(g);
+            }
+        }
+    }
+
+    pub fn enabled_nodes(&self) -> Vec<&Node> {
+        let mut out = Vec::new();
+        for src in &self.sources {
+            if !src.enabled {
+                continue;
+            }
+            for n in &src.nodes {
+                out.push(n);
+            }
+        }
+        out
     }
 
     pub fn all_nodes(&self) -> Vec<&Node> {
@@ -738,4 +935,113 @@ pub fn compute_skip_binding(source_id: &str, source_url: &str, node: &Node) -> S
     h.update(b"\0");
     h.update(node.pin_endpoint().as_bytes());
     hex::encode(h.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activate_source_switches_between_single_and_merged_modes() {
+        let mut cfg = AppConfig::default();
+        cfg.sources.push(SubscriptionSource {
+            id: "sub_a".into(),
+            title: "Sub A".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        cfg.sources.push(SubscriptionSource {
+            id: "sub_b".into(),
+            title: "Sub B".into(),
+            enabled: false,
+            ..Default::default()
+        });
+
+        // Activating a disabled subscription re-enables it and scopes the UrlTest group
+        let auto = cfg.activate_source(Some("sub_b")).unwrap();
+        assert_eq!(cfg.active_source_id.as_deref(), Some("sub_b"));
+        assert!(cfg.sources[1].enabled);
+        let ag = cfg.groups.iter().find(|g| g.name == auto).unwrap();
+        assert_eq!(ag.source_id.as_deref(), Some("sub_b"));
+        assert!(!ag.include_all);
+
+        // Switching to merged mode (None) sets include_all = true and clears source_id
+        let auto2 = cfg.activate_source(None).unwrap();
+        assert_eq!(cfg.active_source_id, None);
+        let ag2 = cfg.groups.iter().find(|g| g.name == auto2).unwrap();
+        assert_eq!(ag2.source_id, None);
+        assert!(ag2.include_all);
+    }
+
+    #[test]
+    fn activate_source_and_merge_preserve_custom_urltest_groups() {
+        let mut cfg = AppConfig::default();
+        cfg.sources.push(SubscriptionSource {
+            id: "sub_a".into(),
+            title: "Sub A".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        cfg.sources.push(SubscriptionSource {
+            id: "sub_b".into(),
+            title: "Sub B".into(),
+            enabled: true,
+            ..Default::default()
+        });
+
+        // User creates two custom preferred url-test groups (one filtered, one hand-picked)
+        cfg.groups.push(ProxyGroupConfig {
+            name: "香港优选".into(),
+            kind: GroupKind::UrlTest,
+            include_all: false,
+            source_id: Some("sub_a".into()),
+            filter: Some("HK|香港".into()),
+            ..Default::default()
+        });
+        cfg.groups.push(ProxyGroupConfig {
+            name: "⚡ 自动选优".into(),
+            kind: GroupKind::UrlTest,
+            proxies: vec!["node-1".into(), "node-2".into()],
+            include_all: false,
+            ..Default::default()
+        });
+        cfg.groups[0].proxies.insert(0, "香港优选".into());
+
+        // Switch sub_a -> sub_b -> None -> sub_a
+        let managed = cfg.activate_source(Some("sub_a")).unwrap();
+        assert_eq!(managed, "⚡ 当前订阅优选");
+        let _ = cfg.activate_source(Some("sub_b")).unwrap();
+        let _ = cfg.activate_source(None).unwrap();
+        let _ = cfg.activate_source(Some("sub_a")).unwrap();
+
+        // Both user custom preferred groups MUST be 100% intact!
+        let hk = cfg.groups.iter().find(|g| g.name == "香港优选").unwrap();
+        assert_eq!(hk.source_id.as_deref(), Some("sub_a"));
+        assert_eq!(hk.filter.as_deref(), Some("HK|香港"));
+        assert!(!hk.include_all);
+        assert!(!hk.managed_active_sub);
+
+        let custom_auto = cfg.groups.iter().find(|g| g.name == "⚡ 自动选优").unwrap();
+        assert_eq!(custom_auto.proxies, vec!["node-1", "node-2"]);
+        assert!(!custom_auto.include_all);
+        assert!(!custom_auto.managed_active_sub);
+
+        // Main Select group still contains 香港优选 AND the managed group
+        assert!(cfg.groups[0].proxies.contains(&"香港优选".to_string()));
+        assert!(cfg.groups[0].proxies.contains(&"⚡ 当前订阅优选".to_string()));
+
+        // Importing another subscription with import_groups=true merges without wiping custom groups
+        cfg.merge_imported_groups(
+            vec![ProxyGroupConfig {
+                name: "新机场分组".into(),
+                kind: GroupKind::Select,
+                proxies: vec!["DIRECT".into()],
+                ..Default::default()
+            }],
+            false,
+        );
+        assert!(cfg.groups.iter().any(|g| g.name == "香港优选"));
+        assert!(cfg.groups.iter().any(|g| g.name == "⚡ 自动选优"));
+        assert!(cfg.groups.iter().any(|g| g.name == "新机场分组"));
+    }
 }

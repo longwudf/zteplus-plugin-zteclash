@@ -262,7 +262,7 @@
 
   function renderOverview() {
     if (!state) return;
-    $("coreVer").textContent = "v" + (state.version || "1.0.3");
+    $("coreVer").textContent = "v" + (state.version || "1.0.4");
     $("hdrMeta").textContent = `${state.profile}档 (${state.slot_capacity} 槽) · 上游 DNS ${state.upstream_dns} · CA ${state.roots_loaded ? "已加载" : "内置"}`;
     const modeZh = state.mode === "global" ? "全局模式" : state.mode === "direct" ? "直连模式" : "规则模式";
     $("annText").textContent = state.enabled
@@ -277,31 +277,191 @@
 
     $("ovNodeCnt").textContent = `${(state.nodes || []).length} 节点`;
     $("ovExit").textContent = state.active_exit || "DIRECT";
+    $("ovExit").title = state.active_exit || "DIRECT";
+    $("ovExit").className = "badge " + (state.active_exit && state.active_exit !== "DIRECT" && state.active_exit !== "REJECT" ? "green" : "");
     $("ipProxyExit").textContent = state.active_exit || "DIRECT";
     $("qMixed").checked = !!state.mixed.enabled;
     $("ovMixAddr").textContent = state.mixed.enabled
       ? `${state.lan_ip}:${state.mixed.port}`
       : `未启用 :${state.mixed.port}`;
+    const apiEl = $("ovApiHint");
+    if (apiEl) {
+      const apiBase = new URL("./", location.href).href.replace(/\/$/, "");
+      apiEl.textContent = apiBase.replace(/^https?:\/\//, "");
+      apiEl.title = apiBase;
+    }
+    renderOvNodeSelect();
 
     const sel = $("ovSubSelect");
-    const prev = sel.value;
     const srcs = state.sources || [];
+    const enabledSrcs = srcs.filter((s) => s.enabled !== false);
+    const activeId = state.active_source_id || "";
+    const badge = $("ovSubBadge");
     if (!srcs.length) {
-      sel.innerHTML = `<option value="">未选择配置文件</option>`;
+      sel.innerHTML = `<option value="">未选择订阅</option>`;
+      badge.hidden = true;
       $("btnSubRefresh").hidden = true;
       $("ovQuotaFill").style.width = "0%";
       $("ovQuotaText").textContent = "尚未导入配置文件，请前往「配置订阅」添加。";
     } else {
-      sel.innerHTML = srcs.map((s) => `<option value="${esc(s.id)}">${esc(s.title)} (${s.node_count} 节点)</option>`).join("");
-      if (srcs.some((s) => s.id === prev)) sel.value = prev;
+      const opts = [];
+      if (enabledSrcs.length > 1) {
+        opts.push(`<option value="">${!activeId ? "★ " : ""}全部订阅（合并 ${enabledSrcs.reduce((a, b) => a + b.node_count, 0)} 节点）</option>`);
+      }
+      for (const s of enabledSrcs) {
+        const mark = activeId === s.id ? "★ " : "";
+        opts.push(`<option value="${esc(s.id)}">${mark}${esc(s.title)} (${s.node_count} 节点)</option>`);
+      }
+      if (!enabledSrcs.length) {
+        opts.push(`<option value="">所有订阅均已停用</option>`);
+      }
+      sel.innerHTML = opts.join("");
+      if (activeId && enabledSrcs.some((s) => s.id === activeId)) {
+        sel.value = activeId;
+        badge.hidden = false;
+        badge.className = "badge green";
+        badge.textContent = "当前生效";
+      } else if (enabledSrcs.length > 1) {
+        sel.value = "";
+        badge.hidden = false;
+        badge.className = "badge blue";
+        badge.textContent = "全部合并";
+      } else if (enabledSrcs.length === 1) {
+        sel.value = enabledSrcs[0].id;
+        badge.hidden = false;
+        badge.className = "badge green";
+        badge.textContent = "当前生效";
+      } else {
+        badge.hidden = true;
+      }
       renderOvSubQuota();
     }
   }
 
+  function renderOvNodeSelect() {
+    const sel = $("ovNodeSelect");
+    const hint = $("ovNodeHint");
+    const delayBox = $("ovExitDelay");
+    if (!sel || !state) return;
+
+    const groups = state.groups || [];
+    const nodes = state.nodes || [];
+    const lats = state._latencies || {};
+    const nodeMap = new Map(nodes.map((n) => [n.name, n]));
+    const defGrp = groups.find((g) => g.name === state.default_group) || groups[0];
+    const fmtLat = (name) => {
+      const ms = lats[name] ?? nodeMap.get(name)?.latency;
+      if (ms === undefined || ms === null) return "";
+      return ms < 0 ? " [超时]" : ` (${ms} ms)`;
+    };
+
+    const exitLat = lats[state.active_exit] ?? nodeMap.get(state.active_exit)?.latency;
+    if (delayBox) {
+      delayBox.innerHTML =
+        state.active_exit && state.active_exit !== "DIRECT" && state.active_exit !== "REJECT" && exitLat !== undefined && exitLat !== null
+          ? delayPill(exitLat)
+          : "";
+    }
+
+    if (!groups.length || (!nodes.length && !groups.some((g) => g.all && g.all.length))) {
+      sel.innerHTML = `<option value="">DIRECT（尚未导入节点）</option>`;
+      sel.disabled = true;
+      if (hint) hint.textContent = "请先前往「配置订阅」导入节点后即可在此快速切换";
+      return;
+    }
+
+    sel.disabled = false;
+    const isSelectDef = defGrp && defGrp.type === "select";
+    const currentChoice = isSelectDef ? (defGrp.now || "DIRECT") : (defGrp ? defGrp.name : "");
+    const activeSrcId = state.active_source_id || "";
+    const activeSrc = (state.sources || []).find((s) => s.id === activeSrcId && s.enabled !== false);
+    const enabledSrcCount = (state.sources || []).filter((s) => s.enabled !== false).length;
+
+    const parts = [];
+    // 1. Strategy groups & built-ins
+    const grpOpts = [];
+    for (const g of groups) {
+      if (isSelectDef && g.name === defGrp.name) continue;
+      const val = isSelectDef ? g.name : `group::${g.name}`;
+      const tag = g.config?.managed_active_sub ? "[跟随订阅]" :
+        g.type === "url-test" ? "[自动选优]" :
+        g.type === "fallback" ? "[故障切换]" :
+        g.type === "load-balance" ? "[负载均衡]" : "[策略组]";
+      const nowTxt = g.now ? ` → ${g.now}${fmtLat(g.now)}` : "";
+      grpOpts.push(`<option value="${esc(val)}">${esc(g.name)} ${tag}${esc(nowTxt)}</option>`);
+    }
+    if (isSelectDef) {
+      grpOpts.push(`<option value="DIRECT">DIRECT (直连)</option>`);
+    }
+    if (grpOpts.length) {
+      parts.push(`<optgroup label="策略组 / 自动选优">${grpOpts.join("")}</optgroup>`);
+    }
+
+    // 2. Concrete nodes (active subscription prioritized)
+    const primaryNodes = activeSrc ? nodes.filter((n) => n.source_id === activeSrc.id) : nodes;
+    const otherNodes = activeSrc ? nodes.filter((n) => n.source_id !== activeSrc.id) : [];
+
+    if (primaryNodes.length) {
+      const lbl = activeSrc
+        ? `当前订阅节点 · ${activeSrc.title} (${primaryNodes.length})`
+        : `可用节点 (${primaryNodes.length})`;
+      const opts = primaryNodes.map((n) => {
+        const subTag = !activeSrc && enabledSrcCount > 1 && n.source_title ? `[${n.source_title}] ` : "";
+        const val = isSelectDef ? n.name : `node::${n.name}`;
+        return `<option value="${esc(val)}">${esc(subTag + n.name)}${esc(fmtLat(n.name))}</option>`;
+      });
+      parts.push(`<optgroup label="${esc(lbl)}">${opts.join("")}</optgroup>`);
+    }
+    if (otherNodes.length) {
+      const opts = otherNodes.map((n) => {
+        const subTag = n.source_title ? `[${n.source_title}] ` : "";
+        const val = isSelectDef ? n.name : `node::${n.name}`;
+        return `<option value="${esc(val)}">${esc(subTag + n.name)}${esc(fmtLat(n.name))}</option>`;
+      });
+      parts.push(`<optgroup label="其他已启用订阅节点 (${otherNodes.length})">${opts.join("")}</optgroup>`);
+    }
+
+    sel.innerHTML = parts.join("");
+    const wantVal = isSelectDef ? currentChoice : `group::${currentChoice}`;
+    if (Array.from(sel.options).some((o) => o.value === wantVal)) {
+      sel.value = wantVal;
+    } else if (currentChoice) {
+      const extra = document.createElement("option");
+      extra.value = wantVal;
+      extra.textContent = currentChoice;
+      sel.insertBefore(extra, sel.firstChild);
+      sel.value = wantVal;
+    }
+
+    if (hint) {
+      if (!state.enabled) {
+        hint.textContent = `主组 ${defGrp.name} 已预选「${currentChoice}」（启动核心后生效）`;
+      } else if (state.mode === "direct") {
+        hint.textContent = `当前直连模式；切回规则/全局模式后将使用「${currentChoice}」`;
+      } else {
+        hint.textContent = `主组 ${defGrp.name} · 链路 ${(state.active_chain || ["DIRECT"]).join(" → ")}`;
+      }
+    }
+  }
+
   function renderOvSubQuota() {
-    const s = (state?.sources || []).find((x) => x.id === $("ovSubSelect").value) || (state?.sources || [])[0];
+    const srcs = state?.sources || [];
+    const enabledSrcs = srcs.filter((x) => x.enabled !== false);
+    const chosenId = $("ovSubSelect").value;
+    if (!chosenId && enabledSrcs.length > 1) {
+      const remoteCnt = enabledSrcs.filter((x) => x.has_url).length;
+      $("btnSubRefresh").hidden = remoteCnt === 0;
+      $("btnSubRefresh").title = "更新全部订阅";
+      const totalNodes = enabledSrcs.reduce((a, b) => a + (b.node_count || 0), 0);
+      $("ovQuotaFill").style.width = "100%";
+      $("ovQuotaBar").className = "oc-progress";
+      $("ovQuotaText").textContent = `已合并 ${enabledSrcs.length} 个订阅 · 共 ${totalNodes} 个可用节点（切换下拉菜单可切到单个订阅）`;
+      return;
+    }
+    const s = enabledSrcs.find((x) => x.id === chosenId) || enabledSrcs[0] || srcs[0];
     if (!s) return;
     $("btnSubRefresh").hidden = !s.has_url;
+    $("btnSubRefresh").title = `更新订阅：${s.title}`;
     const used = (s.usage?.upload || 0) + (s.usage?.download || 0);
     const total = s.usage?.total || 0;
     const bar = $("ovQuotaBar");
@@ -352,6 +512,16 @@
       didInitOpenGroups = true;
     }
     const q = ($("proxySearch").value || "").trim().toLowerCase();
+    const subFilterEl = $("proxySubFilter");
+    const srcsEnabled = (state?.sources || []).filter((s) => s.enabled !== false);
+    const prevSubFilter = subFilterEl.value;
+    subFilterEl.innerHTML = `<option value="">全部订阅</option>` +
+      srcsEnabled.map((s) => `<option value="${esc(s.id)}">${esc(s.title)} (${s.node_count})</option>`).join("");
+    if (prevSubFilter && srcsEnabled.some((s) => s.id === prevSubFilter)) subFilterEl.value = prevSubFilter;
+    subFilterEl.hidden = srcsEnabled.length <= 1;
+    const subFilter = subFilterEl.value;
+    const multiSubs = srcsEnabled.length > 1;
+
     const sortBy = $("proxySort").value;
     const availOnly = $("proxyAvailOnly").checked;
     const favOnly = $("proxyFavOnly").checked;
@@ -367,16 +537,17 @@
 
     groups.forEach((g, idx) => {
       let members = g.all.slice();
-      if (q || favOnly || availOnly) {
+      if (q || favOnly || availOnly || subFilter) {
         members = members.filter((m) => {
           const n = nodeMap.get(m);
+          if (subFilter && n && n.source_id !== subFilter) return false;
           if (favOnly && !(n && n.favorite)) return false;
           if (availOnly) {
             const ms = lats[m] ?? n?.latency;
             if (ms !== undefined && ms !== null && ms < 0) return false;
           }
           if (q) {
-            const hay = n ? `${m} ${n.type} ${n.server}` : m;
+            const hay = n ? `${m} ${n.type} ${n.server} ${n.source_title || ""}` : m;
             if (!hay.toLowerCase().includes(q) && !g.name.toLowerCase().includes(q)) return false;
           }
           return true;
@@ -410,6 +581,7 @@
         <div class="row fwrap" style="min-width:0">
           <strong>${isOpen ? "▾" : "▸"} ${esc(g.name)}</strong>
           <span class="badge ${tMeta.cls}">${esc(tMeta.text)}</span>
+          ${g.config?.managed_active_sub ? `<span class="badge blue" title="切换当前订阅时自动跟随，不影响其他自定义优选组">跟随当前订阅</span>` : ""}
           <span class="badge green">${esc(g.now)}</span>
           <small>${members.length}/${g.all.length}</small>
         </div>
@@ -482,6 +654,7 @@
             <div class="row between" style="gap:4px">
               <div class="row" style="gap:4px">
                 <span class="badge" style="font-size:10px;padding:1px 5px">${esc(proto.toUpperCase())}</span>
+                ${multiSubs && n && n.source_title ? `<span class="badge blue" style="font-size:10px;padding:1px 5px;max-width:74px;overflow:hidden;text-overflow:ellipsis">${esc(n.source_title)}</span>` : ""}
                 ${n && n.pinned ? `<span class="badge green" style="font-size:10px;padding:1px 5px">PIN</span>` : n && n.skip_verify_active ? `<span class="badge amber" style="font-size:10px;padding:1px 5px">SKIP</span>` : ""}
                 ${n && n.supports_pin ? `<button class="ncard-act" data-cert title="TLS 证书">🔒</button>` : ""}
               </div>
@@ -747,7 +920,6 @@
     $("ruleExtraProxy").value = (r.extra_proxy || []).join("\n");
     $("ruleExtraDirect").value = (r.extra_direct || []).join("\n");
     $("ruleCustomText").value = (r.custom_rules || [])
-      .slice(0, 600)
       .map((x) => x.kind === "MATCH" ? `MATCH,${x.target}` : `${x.kind},${x.value},${x.target}${x.no_resolve ? ",no-resolve" : ""}`)
       .join("\n");
 
@@ -793,50 +965,128 @@
     });
   }
 
+  let subAddFormExpanded = null;
+
   function renderSubscribe() {
-    const tb = $("subsTbody");
-    tb.innerHTML = "";
+    const list = $("subsCardList");
+    list.innerHTML = "";
+    const srcs = state.sources || [];
+    const enabledSrcs = srcs.filter((s) => s.enabled !== false);
+    const activeId = state.active_source_id || "";
+
+    $("subsCountBadge").textContent = `${srcs.length} 个`;
+    const activeSrc = srcs.find((s) => s.id === activeId);
+    const hint = $("subsActiveHint");
+    if (activeSrc) {
+      hint.hidden = false;
+      hint.className = "badge green";
+      hint.textContent = `当前使用：${activeSrc.title}`;
+    } else if (enabledSrcs.length > 1) {
+      hint.hidden = false;
+      hint.className = "badge blue";
+      hint.textContent = `当前模式：全部 ${enabledSrcs.length} 个订阅合并`;
+    } else if (enabledSrcs.length === 1) {
+      hint.hidden = false;
+      hint.className = "badge green";
+      hint.textContent = `当前使用：${enabledSrcs[0].title}`;
+    } else {
+      hint.hidden = true;
+    }
+
+    $("btnActivateAllSubs").hidden = !(enabledSrcs.length > 1 && activeId);
+    $("btnRefreshAllSubs").hidden = !enabledSrcs.some((s) => s.has_url);
+
+    // Auto-collapse add form when subscriptions already exist (first open only)
+    if (subAddFormExpanded === null) {
+      subAddFormExpanded = srcs.length === 0;
+    }
+    $("subAddCard").hidden = !subAddFormExpanded;
+    $("btnCloseAddSub").hidden = srcs.length === 0;
+
     const bulkSel = $("bulkPinSrc");
     const prevBulk = bulkSel.value;
-    bulkSel.innerHTML = (state.sources || []).map((s) => `<option value="${esc(s.id)}">${esc(s.title)}</option>`).join("");
+    bulkSel.innerHTML = srcs.map((s) => `<option value="${esc(s.id)}">${esc(s.title)}</option>`).join("");
     if (prevBulk) bulkSel.value = prevBulk;
 
-    if (!state.sources.length) {
-      tb.innerHTML = `<tr><td colspan="6" class="muted">尚未添加配置订阅</td></tr>`;
+    if (!srcs.length) {
+      list.innerHTML = `<div class="muted" style="padding:12px 4px">尚未添加配置订阅，请在下方输入 HTTPS 订阅地址或上传配置文件导入。</div>`;
       return;
     }
-    for (const s of state.sources) {
+
+    for (const s of srcs) {
+      const enabled = s.enabled !== false;
+      const isActive = enabled && (activeId === s.id || (!activeId && enabledSrcs.length === 1));
       const used = (s.usage?.upload || 0) + (s.usage?.download || 0);
       const total = s.usage?.total || 0;
+      const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+      const barCls = total > 0 ? ("oc-progress" + (pct >= 90 ? " crit" : pct >= 70 ? " warn" : "")) : "oc-progress";
       const quotaTxt = total > 0
-        ? `${fmtBytes(used)} / ${fmtBytes(total)}${s.usage.expire ? " · " + new Date(s.usage.expire * 1000).toLocaleDateString() : ""}`
-        : "—";
-      const tr = document.createElement("tr");
-      tr.innerHTML = `
-        <td><strong>${esc(s.title)}</strong>${s.exclude_filter ? `<br><small>排除: ${esc(s.exclude_filter)}</small>` : ""}</td>
-        <td><span class="badge blue">${s.node_count}</span></td>
-        <td><small>${esc(quotaTxt)}</small></td>
-        <td>
-          <select data-iv style="width:98px">
-            <option value="0"${s.interval_hours === 0 ? " selected" : ""}>手动</option>
-            <option value="6"${s.interval_hours === 6 ? " selected" : ""}>每 6 小时</option>
-            <option value="12"${s.interval_hours === 12 ? " selected" : ""}>每 12 小时</option>
-            <option value="24"${s.interval_hours === 24 ? " selected" : ""}>每 24 小时</option>
-            <option value="72"${s.interval_hours === 72 ? " selected" : ""}>每 72 小时</option>
-          </select>
-        </td>
-        <td><label class="plugin-switch sm"><input type="checkbox" data-skip ${s.allow_skip_verify ? "checked" : ""} /><span class="plugin-slider"></span></label></td>
-        <td>
-          <div class="row">
+        ? `已用 ${fmtBytes(used)} / ${fmtBytes(total)} (${pct}%)${s.usage.expire ? " · 到期 " + new Date(s.usage.expire * 1000).toLocaleDateString() : ""}`
+        : `共 ${s.node_count} 个节点${s.has_url ? "" : "（本地导入）"}`;
+      const updTxt = s.updated_at ? `更新于 ${new Date(s.updated_at * 1000).toLocaleString()}` : "";
+
+      const card = document.createElement("div");
+      card.className = "sub-item-card" + (isActive ? " active" : "") + (!enabled ? " disabled" : "");
+      card.innerHTML = `
+        <div class="row between fwrap" style="gap:6px">
+          <div class="row fwrap" style="gap:6px;min-width:0">
+            <strong style="font-size:14px">${esc(s.title)}</strong>
+            ${isActive ? `<span class="badge green">当前使用中</span>` : !enabled ? `<span class="badge">已停用</span>` : `<span class="badge">备用</span>`}
+            <span class="badge blue">${s.node_count} 节点</span>
+          </div>
+          <div class="row" style="gap:6px">
+            ${!isActive ? `<button class="oc-btn oc-btn-blue sm" data-use>${enabled ? "切换使用" : "启用并切换"}</button>` : ""}
+            <label class="plugin-switch sm" title="${enabled ? "停用该订阅（保留配置）" : "启用该订阅"}"><input type="checkbox" data-en ${enabled ? "checked" : ""} /><span class="plugin-slider"></span></label>
+          </div>
+        </div>
+        <div class="sub-item-meta">
+          ${s.url_host ? `<span class="mono">${esc(s.url_host)}</span>` : `<span>本地配置</span>`}
+          ${updTxt ? `<span>· ${esc(updTxt)}</span>` : ""}
+          ${s.include_filter ? `<span>· 筛选: ${esc(s.include_filter)}</span>` : ""}
+          ${s.exclude_filter ? `<span>· 排除: ${esc(s.exclude_filter)}</span>` : ""}
+        </div>
+        ${total > 0 ? `<div class="${barCls}"><i style="width:${pct}%"></i></div>` : ""}
+        <small>${esc(quotaTxt)}</small>
+        <div class="sub-item-foot">
+          <div class="row fwrap" style="gap:8px">
+            <select data-iv style="width:96px" title="自动更新周期">
+              <option value="0"${s.interval_hours === 0 ? " selected" : ""}>手动更新</option>
+              <option value="6"${s.interval_hours === 6 ? " selected" : ""}>每 6 小时</option>
+              <option value="12"${s.interval_hours === 12 ? " selected" : ""}>每 12 小时</option>
+              <option value="24"${s.interval_hours === 24 ? " selected" : ""}>每 24 小时</option>
+              <option value="72"${s.interval_hours === 72 ? " selected" : ""}>每 72 小时</option>
+            </select>
+            <label class="check" title="允许自签名证书节点跳过校验"><input type="checkbox" data-skip ${s.allow_skip_verify ? "checked" : ""} />自签名</label>
+          </div>
+          <div class="row fwrap" style="gap:5px">
             <button class="oc-btn sm" data-ed>编辑</button>
-            ${s.has_url ? `<button class="oc-btn oc-btn-soft sm" data-rf>更新配置</button>` : `<span class="badge">本地</span>`}
+            ${s.has_url ? `<button class="oc-btn oc-btn-soft sm" data-rf>更新</button>` : ""}
             <button class="oc-btn oc-btn-danger sm" data-del>删除</button>
           </div>
-        </td>`;
-      tr.querySelector("[data-ed]").onclick = () => {
+        </div>`;
+
+      const useBtn = card.querySelector("[data-use]");
+      if (useBtn) useBtn.onclick = async () => {
+        useBtn.disabled = true; useBtn.textContent = "切换中...";
+        try {
+          await api("sources/activate", { id: s.id });
+          toast("已切换当前订阅 → " + s.title);
+          await loadStatus();
+        } catch (err) { toast(err.message, "err"); }
+        finally { useBtn.disabled = false; }
+      };
+      card.querySelector("[data-en]").onchange = async (ev) => {
+        try {
+          await api("sources/options", { id: s.id, enabled: ev.target.checked });
+          toast(ev.target.checked ? `已启用订阅：${s.title}` : `已停用订阅：${s.title}`);
+          await loadStatus();
+        } catch (err) { toast(err.message, "err"); await loadStatus(); }
+      };
+      card.querySelector("[data-ed]").onclick = () => {
         editingSubId = s.id;
         $("seTitleHead").textContent = "编辑订阅 · " + s.title;
         $("seTitle").value = s.title || "";
+        $("seUrl").value = "";
         $("seUA").value = s.user_agent || "";
         $("seIncFilter").value = s.include_filter || "";
         $("seExcFilter").value = s.exclude_filter || "";
@@ -844,17 +1094,17 @@
         $("subEditPanel").hidden = false;
         $("subEditPanel").scrollIntoView({ block: "nearest" });
       };
-      tr.querySelector("[data-iv]").onchange = async (ev) => {
+      card.querySelector("[data-iv]").onchange = async (ev) => {
         await api("sources/options", { id: s.id, interval_hours: Number(ev.target.value) });
         toast("自动更新周期已保存");
         await loadStatus();
       };
-      tr.querySelector("[data-skip]").onchange = async (ev) => {
+      card.querySelector("[data-skip]").onchange = async (ev) => {
         await api("sources/options", { id: s.id, allow_skip_verify: ev.target.checked });
         toast("自签名校验选项已保存");
         await loadStatus();
       };
-      const rf = tr.querySelector("[data-rf]");
+      const rf = card.querySelector("[data-rf]");
       if (rf) rf.onclick = async () => {
         rf.disabled = true; rf.textContent = "更新中...";
         try {
@@ -862,14 +1112,15 @@
           toast("订阅已更新: " + s.title);
           await loadStatus();
         } catch (err) { toast(err.message, "err"); }
-        finally { rf.disabled = false; rf.textContent = "更新配置"; }
+        finally { rf.disabled = false; rf.textContent = "更新"; }
       };
-      tr.querySelector("[data-del]").onclick = async () => {
+      card.querySelector("[data-del]").onclick = async () => {
+        if (!confirm(`确定删除订阅「${s.title}」吗？（共 ${s.node_count} 个节点）`)) return;
         await api("sources/delete", { id: s.id });
         toast("已删除订阅: " + s.title);
         await loadStatus();
       };
-      tb.appendChild(tr);
+      list.appendChild(card);
     }
   }
 
@@ -1007,10 +1258,16 @@
 
   async function doRefreshCurrentSub() {
     const sid = $("ovSubSelect").value;
-    if (!sid) return toast("当前没有可更新的远程订阅", "err");
+    const srcs = (state?.sources || []).filter((s) => s.enabled !== false && s.has_url);
+    if (!srcs.length) return toast("当前没有可更新的远程订阅", "err");
     try {
-      await api("sources/refresh", { id: sid });
-      toast("当前订阅已更新");
+      if (!sid) {
+        const r = await api("sources/refresh_all", {});
+        toast(`全部订阅更新完成：成功 ${r.updated}${r.failed ? `，失败 ${r.failed}` : ""}`);
+      } else {
+        await api("sources/refresh", { id: sid });
+        toast("当前订阅已更新");
+      }
       await loadStatus();
     } catch (err) { toast(err.message, "err"); }
   }
@@ -1079,7 +1336,74 @@
     quickToggle("qFilterV6", (v) => ({ filter_ipv6: v }), "IPv6 过滤已更新");
     quickToggle("qDirectGames", (v) => ({ direct_games: v }), "游戏直连已更新");
 
-    $("ovSubSelect").onchange = renderOvSubQuota;
+    $("ovSubSelect").onchange = async () => {
+      const sid = $("ovSubSelect").value;
+      renderOvSubQuota();
+      try {
+        const r = await api("sources/activate", { id: sid });
+        toast("已切换当前订阅 → " + (r.active_group || (sid ? "指定订阅" : "全部合并")));
+        await loadStatus();
+      } catch (err) { toast(err.message, "err"); await loadStatus(); }
+    };
+    $("ovNodeSelect").onchange = async () => {
+      const raw = $("ovNodeSelect").value;
+      if (!raw || !state) return;
+      const defGrp = (state.groups || []).find((g) => g.name === state.default_group) || (state.groups || [])[0];
+      if (!defGrp) return;
+      try {
+        if (defGrp.type === "select") {
+          await api("groups/select", { group: defGrp.name, member: raw });
+          toast(`出口已切换 → ${raw}`);
+        } else if (raw.startsWith("group::")) {
+          const gname = raw.slice("group::".length);
+          await api("quick", { default_group: gname });
+          toast(`默认主策略组已切换 → ${gname}`);
+        } else if (raw.startsWith("node::")) {
+          const nname = raw.slice("node::".length);
+          const selGrp = (state.groups || []).find((g) => g.type === "select");
+          if (selGrp) {
+            await api("groups/select", { group: selGrp.name, member: nname });
+            await api("quick", { default_group: selGrp.name });
+            toast(`出口已切换 → ${nname}`);
+          } else {
+            await api("groups/select", { group: defGrp.name, member: nname });
+            toast(`出口已切换 → ${nname}`);
+          }
+        }
+        await loadStatus();
+      } catch (err) { toast(err.message, "err"); await loadStatus(); }
+    };
+    $("btnOvProbeExit").onclick = async () => {
+      if (!state) return;
+      const b = $("btnOvProbeExit");
+      const defGrp = (state.groups || []).find((g) => g.name === state.default_group) || (state.groups || [])[0];
+      const chosen = defGrp?.type === "select" ? defGrp.now : defGrp?.name;
+      const targetGrp = (state.groups || []).find((g) => g.name === chosen);
+      b.disabled = true;
+      try {
+        if (targetGrp && ["url-test", "fallback", "load-balance"].includes(targetGrp.type)) {
+          const r = await api("groups/test", { group: targetGrp.name });
+          Object.assign(state._latencies, r.results || {});
+          toast(`${targetGrp.name} 测速完成 · 当前出口: ${r.selected}`);
+          await loadStatus();
+        } else {
+          const nodeName = state.active_exit && state.active_exit !== "DIRECT" && state.active_exit !== "REJECT"
+            ? state.active_exit : chosen;
+          if (!nodeName || nodeName === "DIRECT" || nodeName === "REJECT") {
+            toast("当前出口为直连/拦截，无需节点测速");
+          } else {
+            const r = await api("nodes/probe", { name: nodeName });
+            state._latencies[nodeName] = r.millis;
+            renderOverview();
+            toast(`${nodeName}: ${r.millis} ms`);
+          }
+        }
+      } catch (err) {
+        if (state.active_exit) state._latencies[state.active_exit] = -1;
+        renderOverview();
+        toast(err.message, "err");
+      } finally { b.disabled = false; }
+    };
     $("btnGoSubscribe").onclick = () => switchTab("subscribe");
     $("btnGoOverwrite").onclick = () => switchTab("overwrite");
     $("btnOpenPanel").onclick = () => switchTab("panel");
@@ -1154,7 +1478,7 @@
     };
 
     // Control Panel
-    ["proxySearch", "proxySort", "proxyAvailOnly", "proxyFavOnly", "proxyListMode"].forEach((id) => {
+    ["proxySearch", "proxySubFilter", "proxySort", "proxyAvailOnly", "proxyFavOnly", "proxyListMode"].forEach((id) => {
       $(id).addEventListener("input", renderProxiesWall);
       $(id).addEventListener("change", renderProxiesWall);
     });
@@ -1207,8 +1531,26 @@
         exclude_filter: scope !== "pool" && $("geExclude").value.trim() || null,
         url: $("geUrl").value.trim(), interval, tolerance, lazy: $("geLazy").checked,
         selected: old?.selected ?? null,
+        // Any user-created or user-edited group is permanently protected from subscription-switch overwrites
+        managed_active_sub: false,
       };
-      if (old) next[editingGroupIdx] = cfg; else next.push(cfg);
+      if (old) {
+        next[editingGroupIdx] = cfg;
+        if (old.name !== name) {
+          for (let i = 0; i < next.length; i++) {
+            if (i === editingGroupIdx) continue;
+            if (Array.isArray(next[i].proxies)) {
+              next[i] = {
+                ...next[i],
+                proxies: next[i].proxies.map((p) => (p === old.name ? name : p)),
+                selected: next[i].selected === old.name ? name : next[i].selected,
+              };
+            }
+          }
+        }
+      } else {
+        next.push(cfg);
+      }
       if (!old && !$("geJoinMainWrap").hidden && $("geJoinMain").checked) {
         const mainIdx = next.findIndex((x) => x.name === state.default_group && x.type === "select");
         if (mainIdx >= 0 && next[mainIdx].name !== name && !(next[mainIdx].proxies || []).includes(name)) {
@@ -1434,20 +1776,50 @@
     };
 
     // Subscribe
+    $("btnToggleAddSub").onclick = () => {
+      subAddFormExpanded = !subAddFormExpanded;
+      $("subAddCard").hidden = !subAddFormExpanded;
+      if (subAddFormExpanded) $("subAddCard").scrollIntoView({ block: "nearest" });
+    };
+    $("btnCloseAddSub").onclick = () => {
+      subAddFormExpanded = false;
+      $("subAddCard").hidden = true;
+    };
+    $("btnActivateAllSubs").onclick = async () => {
+      try {
+        await api("sources/activate", { id: "" });
+        toast("已切换为全部订阅合并模式");
+        await loadStatus();
+      } catch (err) { toast(err.message, "err"); }
+    };
+    $("btnRefreshAllSubs").onclick = async () => {
+      const b = $("btnRefreshAllSubs");
+      b.disabled = true; b.textContent = "全部更新中...";
+      try {
+        const r = await api("sources/refresh_all", {});
+        const msg = `更新完成：成功 ${r.updated}` + (r.failed ? `，失败 ${r.failed}` : "");
+        toast(msg, r.failed ? "err" : "ok");
+        await loadStatus();
+      } catch (err) { toast(err.message, "err"); }
+      finally { b.disabled = false; b.textContent = "全部更新"; }
+    };
     $("btnCancelSubEdit").onclick = () => { $("subEditPanel").hidden = true; editingSubId = null; };
     $("btnSaveSubEdit").onclick = async () => {
       if (!editingSubId) return;
       try {
-        await api("sources/options", {
+        const payload = {
           id: editingSubId,
           title: $("seTitle").value.trim(),
           user_agent: $("seUA").value.trim(),
           include_filter: $("seIncFilter").value.trim(),
           exclude_filter: $("seExcFilter").value.trim(),
           custom_headers: $("seHeaders").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
-        });
+        };
+        const newUrl = $("seUrl").value.trim();
+        if (newUrl) payload.url = newUrl;
+        await api("sources/options", payload);
         $("subEditPanel").hidden = true; editingSubId = null;
-        toast("订阅配置已保存（筛选规则将在下次更新生效）");
+        toast("订阅配置已保存（新地址/筛选规则将在下次更新生效）");
         await loadStatus();
       } catch (err) { toast(err.message, "err"); }
     };
@@ -1473,7 +1845,6 @@
         previewTicket = r.ticket;
         const skipCnt = (r.nodes || []).filter((n) => n.skip_req).length;
         const box = $("subPreviewBox"); box.hidden = false;
-        const hasAuto = (r.groups || []).some((g) => g.type === "url-test");
         box.innerHTML = `
           <div class="row between fwrap">
             <strong>${esc(r.title)} (${esc(r.format)})</strong>
@@ -1485,8 +1856,9 @@
             </div>
           </div>
           <div class="row fwrap">
-            <label class="check"><input id="impGroups" type="checkbox" ${r.group_count > 0 ? "checked" : ""} />导入策略组</label>
-            <label class="check"><input id="impAutoGroup" type="checkbox" ${!hasAuto ? "checked" : ""} />自动生成「⚡ 自动选优」组</label>
+            <label class="check"><input id="impActivate" type="checkbox" checked />导入后设为当前订阅</label>
+            <label class="check"><input id="impGroups" type="checkbox" ${(state?.sources || []).length === 0 && r.group_count > 0 ? "checked" : ""} />导入策略组</label>
+            <label class="check"><input id="impAutoGroup" type="checkbox" />同时创建该订阅独立优选组</label>
             <label class="check"><input id="impRules" type="checkbox" />导入分流规则</label>
             <label class="check"><input id="impSkipVerify" type="checkbox" checked />允许 skip-cert-verify</label>
             <button class="oc-btn oc-btn-apply sm" id="btnCommitSub">保存配置并导入</button>
@@ -1494,7 +1866,9 @@
         $("btnCommitSub").onclick = async () => {
           try {
             await api("sources/commit", {
-              ticket: previewTicket, import_groups: $("impGroups").checked,
+              ticket: previewTicket,
+              activate: $("impActivate").checked,
+              import_groups: $("impGroups").checked,
               create_auto_group: $("impAutoGroup").checked,
               import_rules: $("impRules").checked, allow_skip_verify: $("impSkipVerify").checked,
               interval_hours: 0,
@@ -1502,6 +1876,7 @@
               exclude_filter: collectExcludeRegex(),
             });
             box.hidden = true; $("subContent").value = ""; $("subUrl").value = ""; $("subTitle").value = "";
+            subAddFormExpanded = false;
             didInitOpenGroups = false;
             toast("订阅导入成功！");
             await loadStatus();

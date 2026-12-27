@@ -124,11 +124,17 @@ impl ProxyManager {
         let mut owners = HashMap::new();
         let mut aliases = HashMap::<String, HashMap<String, String>>::new();
         for src in &cfg.sources {
+            if !src.enabled {
+                continue;
+            }
             for node in &src.nodes {
                 owners.insert(node.name.as_str(), src.id.as_str());
             }
         }
         for src in &cfg.sources {
+            if !src.enabled {
+                continue;
+            }
             for node in &src.nodes {
                 // Keep the existing unqualified name for the last owner. Give
                 // earlier owners a distinct key so scoped groups never dial a
@@ -167,7 +173,7 @@ impl ProxyManager {
             }
         }
 
-        // Pass 2: build dialer-proxy chained nodes (OpenClash relay support!)
+        // Pass 2: build dialer-proxy chained nodes (relay support)
         for (src, node, key) in chained {
             let relay_name = node.dialer_proxy.as_deref().unwrap_or("");
             let relay_key = aliases

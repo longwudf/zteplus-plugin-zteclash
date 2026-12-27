@@ -1,7 +1,9 @@
 use super::{DialContext, DialFuture, Outbound};
 use crate::config::Node;
 use crate::netutil::TargetAddr;
-use crate::transport::{wrap_tls, BoxStream, ObfsHttpStream, WsStream};
+use crate::transport::{wrap_tls, BoxStream, ObfsHttpStream, ObfsTlsStream, WsStream};
+use aes::cipher::BlockEncrypt;
+use aes::{Aes128, Aes256};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use base64::Engine;
@@ -24,6 +26,9 @@ enum CipherKind {
     Ss2022Aes128Gcm,
     Ss2022Aes256Gcm,
     Ss2022ChaCha20Poly1305,
+    Aes128Cfb,
+    Aes256Cfb,
+    PlainNone,
 }
 
 impl CipherKind {
@@ -35,19 +40,26 @@ impl CipherKind {
             "2022-blake3-aes-128-gcm" => Ok(Self::Ss2022Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Ss2022Aes256Gcm),
             "2022-blake3-chacha20-poly1305" => Ok(Self::Ss2022ChaCha20Poly1305),
+            "aes-128-cfb" => Ok(Self::Aes128Cfb),
+            "aes-256-cfb" => Ok(Self::Aes256Cfb),
+            "none" | "plain" => Ok(Self::PlainNone),
             other => Err(format!("不支持的 Shadowsocks 加密方式: {other}")),
         }
     }
 
     fn key_len(&self) -> usize {
         match self {
-            Self::Aes128Gcm | Self::Ss2022Aes128Gcm => 16,
+            Self::Aes128Gcm | Self::Ss2022Aes128Gcm | Self::Aes128Cfb => 16,
+            Self::PlainNone => 0,
             _ => 32,
         }
     }
 
     fn salt_len(&self) -> usize {
-        self.key_len()
+        match self {
+            Self::Aes128Cfb | Self::Aes256Cfb => 16,
+            _ => self.key_len(),
+        }
     }
 
     fn is_2022(&self) -> bool {
@@ -55,6 +67,230 @@ impl CipherKind {
             self,
             Self::Ss2022Aes128Gcm | Self::Ss2022Aes256Gcm | Self::Ss2022ChaCha20Poly1305
         )
+    }
+
+    fn is_cfb(&self) -> bool {
+        matches!(self, Self::Aes128Cfb | Self::Aes256Cfb)
+    }
+}
+
+enum AesBlock {
+    Aes128(Aes128),
+    Aes256(Aes256),
+}
+
+impl AesBlock {
+    fn new(kind: CipherKind, key: &[u8]) -> Self {
+        match kind {
+            CipherKind::Aes128Cfb => Self::Aes128(Aes128::new_from_slice(key).unwrap()),
+            _ => Self::Aes256(Aes256::new_from_slice(key).unwrap()),
+        }
+    }
+
+    fn encrypt_block_bytes(&self, state: &[u8; 16]) -> [u8; 16] {
+        let mut blk = aes::Block::from(*state);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(&mut blk),
+            Self::Aes256(c) => c.encrypt_block(&mut blk),
+        }
+        blk.into()
+    }
+}
+
+/// Byte-accurate NIST SP 800-38A AES-CFB-128 stream state (works across arbitrary chunk sizes).
+struct Cfb128State {
+    cipher: AesBlock,
+    iv: [u8; 16],
+    ks: [u8; 16],
+    pos: usize,
+}
+
+impl Cfb128State {
+    fn new(kind: CipherKind, key: &[u8], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: AesBlock::new(kind, key),
+            iv: *iv,
+            ks: [0u8; 16],
+            pos: 16,
+        }
+    }
+
+    fn encrypt(&mut self, buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            if self.pos == 16 {
+                self.ks = self.cipher.encrypt_block_bytes(&self.iv);
+                self.pos = 0;
+            }
+            let c = *b ^ self.ks[self.pos];
+            self.iv[self.pos] = c;
+            *b = c;
+            self.pos += 1;
+        }
+    }
+
+    fn decrypt(&mut self, buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            if self.pos == 16 {
+                self.ks = self.cipher.encrypt_block_bytes(&self.iv);
+                self.pos = 0;
+            }
+            let c = *b;
+            let p = c ^ self.ks[self.pos];
+            self.iv[self.pos] = c;
+            *b = p;
+            self.pos += 1;
+        }
+    }
+}
+
+type CfbEnc = Cfb128State;
+type CfbDec = Cfb128State;
+
+struct SsCfbStream {
+    inner: BoxStream,
+    kind: CipherKind,
+    key: Vec<u8>,
+    enc: CfbEnc,
+    dec: Option<CfbDec>,
+    iv_buf: BytesMut,
+    write_buf: BytesMut,
+    write_pending: usize,
+}
+
+impl AsyncRead for SsCfbStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            if let Some(ref mut dec) = me.dec {
+                if !me.iv_buf.is_empty() {
+                    let n = me.iv_buf.len().min(buf.remaining());
+                    let mut chunk = me.iv_buf.split_to(n);
+                    dec.decrypt(&mut chunk);
+                    buf.put_slice(&chunk);
+                    return Poll::Ready(Ok(()));
+                }
+                let before = buf.filled().len();
+                match Pin::new(&mut me.inner).poll_read(cx, buf) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let filled = buf.filled_mut();
+                        if filled.len() > before {
+                            dec.decrypt(&mut filled[before..]);
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let mut tmp = [0u8; 64];
+            let mut rb = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut me.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rb.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    me.iv_buf.extend_from_slice(filled);
+                    if me.iv_buf.len() >= 16 {
+                        let mut iv = [0u8; 16];
+                        iv.copy_from_slice(&me.iv_buf.split_to(16));
+                        me.dec = Some(CfbDec::new(me.kind, &me.key, &iv));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsCfbStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        while !me.write_buf.is_empty() {
+            match Pin::new(&mut me.inner).poll_write(cx, &me.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    me.write_buf.clear();
+                    me.write_pending = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "SS CFB write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => me.write_buf.advance(n),
+            }
+        }
+        if me.write_pending > 0 {
+            let done = me.write_pending;
+            me.write_pending = 0;
+            return Poll::Ready(Ok(done));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(16384);
+        let mut ct = buf[..take].to_vec();
+        me.enc.encrypt(&mut ct);
+        me.write_buf.extend_from_slice(&ct);
+        me.write_pending = take;
+        while !me.write_buf.is_empty() {
+            match Pin::new(&mut me.inner).poll_write(cx, &me.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    me.write_buf.clear();
+                    me.write_pending = 0;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "SS CFB write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => me.write_buf.advance(n),
+            }
+        }
+        me.write_pending = 0;
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        while !me.write_buf.is_empty() {
+            match Pin::new(&mut me.inner).poll_write(cx, &me.write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "SS CFB flush zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => me.write_buf.advance(n),
+            }
+        }
+        Pin::new(&mut me.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -76,6 +312,7 @@ impl AeadBox {
             CipherKind::ChaCha20Poly1305 | CipherKind::Ss2022ChaCha20Poly1305 => {
                 Self::ChaCha(ChaCha20Poly1305::new_from_slice(key).unwrap())
             }
+            _ => unreachable!("non-AEAD cipher passed to AeadBox"),
         }
     }
 
@@ -181,40 +418,93 @@ impl Outbound for ShadowsocksOutbound {
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> DialFuture<'a> {
         Box::pin(async move {
             let mut stream = self.ctx.dial_server(&self.node.server, self.node.port).await?;
-            match self.node.plugin.as_deref() {
-                Some("obfs") => {
-                    let host = self
-                        .node
-                        .plugin_host
-                        .clone()
-                        .unwrap_or_else(|| self.node.server.clone());
-                    if self.node.plugin_mode.as_deref() != Some("tls") {
-                        stream = Box::new(ObfsHttpStream::new(stream, host));
+            if let Some(stls_pw) = self.node.shadow_tls_password.as_deref().filter(|s| !s.is_empty()) {
+                let sni = self
+                    .node
+                    .shadow_tls_host
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.node.sni_or_server());
+                stream = crate::shadowtls::connect_shadow_tls(
+                    stream,
+                    sni,
+                    stls_pw,
+                    self.node.shadow_tls_version.unwrap_or(3),
+                    &self.node.alpn,
+                    self.node.client_fingerprint.as_deref(),
+                    self.ctx.pinned_sha256.as_deref(),
+                    self.ctx.skip_verify,
+                )
+                .await?;
+            } else {
+                match self.node.plugin.as_deref() {
+                    Some("obfs") => {
+                        let host = self
+                            .node
+                            .plugin_host
+                            .clone()
+                            .unwrap_or_else(|| self.node.server.clone());
+                        if self.node.plugin_mode.as_deref() == Some("tls") {
+                            stream = Box::new(ObfsTlsStream::new(stream, host));
+                        } else {
+                            stream = Box::new(ObfsHttpStream::new(stream, host));
+                        }
                     }
-                }
-                Some("v2ray-plugin") => {
-                    if self.node.plugin_tls {
-                        stream = wrap_tls(
-                            stream,
-                            self.node
-                                .plugin_host
-                                .as_deref()
-                                .unwrap_or(&self.node.server),
-                            &["http/1.1".to_string()],
-                            self.ctx.pinned_sha256.as_deref(),
-                            self.ctx.skip_verify,
-                        )
-                        .await?;
+                    Some("v2ray-plugin") => {
+                        if self.node.plugin_tls {
+                            stream = wrap_tls(
+                                stream,
+                                self.node
+                                    .plugin_host
+                                    .as_deref()
+                                    .unwrap_or(&self.node.server),
+                                &["http/1.1".to_string()],
+                                self.ctx.pinned_sha256.as_deref(),
+                                self.ctx.skip_verify,
+                            )
+                            .await?;
+                        }
+                        let host = self
+                            .node
+                            .plugin_host
+                            .as_deref()
+                            .unwrap_or(&self.node.server);
+                        let path = self.node.plugin_path.as_deref().unwrap_or("/");
+                        stream = Box::new(
+                            WsStream::connect(stream, host, path, &self.node.headers).await?,
+                        );
                     }
-                    let host = self
-                        .node
-                        .plugin_host
-                        .as_deref()
-                        .unwrap_or(&self.node.server);
-                    let path = self.node.plugin_path.as_deref().unwrap_or("/");
-                    stream = Box::new(WsStream::connect(stream, host, path, &self.node.headers).await?);
+                    _ => {}
                 }
-                _ => {}
+            }
+
+            let addr_bytes = target.to_socks5_bytes();
+            if matches!(self.cipher, CipherKind::PlainNone) {
+                stream.write_all(&addr_bytes).await?;
+                stream.flush().await?;
+                return Ok(stream);
+            }
+            if self.cipher.is_cfb() {
+                let mut iv = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut iv);
+                let mut enc = CfbEnc::new(self.cipher, &self.master_key, &iv);
+                let mut addr_ct = addr_bytes;
+                enc.encrypt(&mut addr_ct);
+                let mut first = Vec::with_capacity(16 + addr_ct.len());
+                first.extend_from_slice(&iv);
+                first.extend_from_slice(&addr_ct);
+                stream.write_all(&first).await?;
+                stream.flush().await?;
+                return Ok(Box::new(SsCfbStream {
+                    inner: stream,
+                    kind: self.cipher,
+                    key: self.master_key.clone(),
+                    enc,
+                    dec: None,
+                    iv_buf: BytesMut::with_capacity(64),
+                    write_buf: BytesMut::with_capacity(1024),
+                    write_pending: 0,
+                }));
             }
 
             let mut salt = vec![0u8; self.cipher.salt_len()];
@@ -225,8 +515,6 @@ impl Outbound for ShadowsocksOutbound {
 
             let mut first_payload = Vec::new();
             first_payload.extend_from_slice(&salt);
-
-            let addr_bytes = target.to_socks5_bytes();
             if self.cipher.is_2022() {
                 // SS-2022 TCP Request Fixed Header (11 bytes): type(0) + timestamp(8) + var_len(2)
                 let ts = std::time::SystemTime::now()
@@ -457,5 +745,34 @@ impl AsyncWrite for SsAeadStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aes_cfb128_roundtrip_across_unaligned_chunks() {
+        for (kind, key) in [
+            (CipherKind::Aes128Cfb, vec![0x11u8; 16]),
+            (CipherKind::Aes256Cfb, vec![0x22u8; 32]),
+        ] {
+            let iv = [0x33u8; 16];
+            let mut enc = Cfb128State::new(kind, &key, &iv);
+            let mut dec = Cfb128State::new(kind, &key, &iv);
+            let msg = b"Shadowsocks AES-CFB-128 arbitrary chunk boundary test 0123456789!";
+            let mut ct = msg.to_vec();
+            // Encrypt in odd-sized slices (3, 7, rest)
+            enc.encrypt(&mut ct[..3]);
+            enc.encrypt(&mut ct[3..10]);
+            enc.encrypt(&mut ct[10..]);
+            assert_ne!(&ct[..], &msg[..]);
+            // Decrypt 1 byte at a time
+            for b in ct.iter_mut() {
+                dec.decrypt(std::slice::from_mut(b));
+            }
+            assert_eq!(&ct[..], &msg[..]);
+        }
     }
 }
