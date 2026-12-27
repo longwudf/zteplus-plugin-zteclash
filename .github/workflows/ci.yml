@@ -1,13 +1,278 @@
 name: CI
-on: [push, pull_request]
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Same static musl linking as the local release build (.cargo/config.toml + WSL test runs).
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C link-self-contained=yes"
+
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  static:
+    name: 静态检查（前端 · 清单 · 版本一致性）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: 前端脚本语法
+        run: |
+          node --check assets/app.js
+          node --check tests/e2e/panel.spec.cjs
+          node --check tests/e2e/sandbox.cjs
+      - name: 版本号、插件清单与前端元素绑定
+        run: node .github/scripts/verify-static.cjs
+
+  test:
+    name: 单元测试（${{ matrix.target }}）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked
-      - run: cargo test --locked
-      - run: node --check assets/app.js
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.target }}
+      - name: 检查锁定依赖
+        run: cargo check --locked --target ${{ matrix.target }}
+      - name: 串行执行全部测试
+        run: cargo test --locked --target ${{ matrix.target }} -- --test-threads=1
+      - name: 并发回归两轮，排查共享状态与竞态
+        run: |
+          for round in 1 2; do
+            echo "并发回归 · 第 $round 轮"
+            cargo test --locked --target ${{ matrix.target }} --quiet
+          done
+
+  arm64:
+    name: ARM64 原生测试与静态构建
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      TARGET: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: arm64
+      - name: 在 ARM64 上执行 musl 测试
+        run: cargo test --locked --target "$TARGET"
+      - name: 优化构建并检查架构、静态链接与体积
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          binary="target/$TARGET/release/zteclash"
+          test -x "$binary"
+          file "$binary"
+          readelf -h "$binary" | grep -E 'Machine: +AArch64'
+          readelf -l -d "$binary" > "$RUNNER_TEMP/elf.txt"
+          if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/elf.txt"; then
+            echo "::error::ARM64 产物依赖动态加载器或共享库"
+            exit 1
+          fi
+          size=$(stat -c %s "$binary")
+          if [ "$size" -gt 8000000 ]; then
+            echo "::error::ARM64 可执行文件 ${size} 字节，超出 8 MB 预算"
+            exit 1
+          fi
+          echo "ARM64 静态可执行文件：${size} 字节" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zteclash-aarch64-musl
+          path: target/aarch64-unknown-linux-musl/release/zteclash
+          retention-days: 3
+          if-no-files-found: error
+
+  package:
+    name: RPKG 打包与官方校验
+    needs: [static, arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: zteclash-aarch64-musl
+          path: ${{ runner.temp }}/bin
+      - name: 获取 ZTEPlus 官方 rpkg 工具源码
+        id: rpkg
+        run: |
+          git clone --depth 1 https://github.com/MiohalationM/zteplus.git .ci/zteplus
+          echo "sha=$(git -C .ci/zteplus rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .ci/zteplus/src/zteplus/go.mod
+          cache: false
+      - name: 编译官方 rpkg 工具
+        working-directory: .ci/zteplus/src/zteplus
+        env:
+          GOTOOLCHAIN: auto
+        run: go build -trimpath -o "$RUNNER_TEMP/rpkg" ./cmd/rpkg
+      - name: 组装运行文件并执行 lint · pack · verify
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          RPKG="$RUNNER_TEMP/rpkg"
+          VER="$(node -p 'require("./package/manifest.json").version')"
+          BIN="$RUNNER_TEMP/bin/zteclash"
+          STAGE="$RUNNER_TEMP/stage"
+          OUT="$RUNNER_TEMP/out"
+          chmod 0755 "$BIN"
+          if ! grep -aq "ZTEClash $VER" "$BIN"; then
+            echo "::error::二进制中缺少版本标记 'ZTEClash $VER'"
+            exit 1
+          fi
+
+          # 只打包插件运行所需文件：manifest.json、bin/zteclash.xz、assets/*
+          mkdir -p "$STAGE/bin" "$STAGE/assets" "$OUT"
+          cp package/manifest.json "$STAGE/manifest.json"
+          cp assets/* "$STAGE/assets/"
+          cp "$BIN" "$STAGE/bin/zteclash"
+          xz -7 --lzma2=dict=2MiB --check=crc32 -f "$STAGE/bin/zteclash"
+          xz -t "$STAGE/bin/zteclash.xz"
+
+          "$RPKG" lint -dir "$STAGE" > "$RUNNER_TEMP/lint.json"
+          node -e 'const r=require(process.argv[1]); if(!r.valid){console.error(JSON.stringify(r,null,2));process.exit(1)}' "$RUNNER_TEMP/lint.json"
+
+          # 使用一次性密钥完整演练签名与验签流程（不上传该签名包）
+          "$RPKG" keygen -key "$RUNNER_TEMP/ci.key" -pub "$RUNNER_TEMP/ci.pub" > /dev/null
+          "$RPKG" pack -format tar -dir "$STAGE" -key "$RUNNER_TEMP/ci.key" -out "$RUNNER_TEMP/signed.rpkg" > /dev/null
+          "$RPKG" verify -in "$RUNNER_TEMP/signed.rpkg" -pub "$RUNNER_TEMP/ci.pub" > /dev/null
+          rm -f "$RUNNER_TEMP/ci.key" "$RUNNER_TEMP/signed.rpkg"
+
+          # 生成供实机测试的未签名包
+          NAME="zteclash-${VER}-${GITHUB_SHA::7}-arm64-unsigned.rpkg"
+          "$RPKG" pack -format tar -dir "$STAGE" -out "$OUT/$NAME" > /dev/null
+          "$RPKG" verify -in "$OUT/$NAME" > /dev/null
+
+          ELF=$(stat -c %s "$BIN"); XZ=$(stat -c %s "$STAGE/bin/zteclash.xz"); PKG=$(stat -c %s "$OUT/$NAME")
+          if [ "$PKG" -gt 8000000 ]; then
+            echo "::error::安装包 ${PKG} 字节，超出 8 MB 预算"
+            exit 1
+          fi
+          (cd "$OUT" && sha256sum "$NAME" > SHA256SUMS.txt)
+          {
+            echo "### ZTEClash ${VER} 安装包"
+            echo ""
+            echo "| 项目 | 大小 |"
+            echo "|---|---|"
+            echo "| ARM64 ELF | ${ELF} 字节 |"
+            echo "| bin/zteclash.xz | ${XZ} 字节 |"
+            echo "| ${NAME} | ${PKG} 字节 |"
+            echo ""
+            echo "官方 rpkg 工具：MiohalationM/zteplus@${{ steps.rpkg.outputs.sha }} · lint / 签名验签 / 未签名验包均通过"
+            echo ""
+            echo "SHA256：\`$(cut -d' ' -f1 "$OUT/SHA256SUMS.txt")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zteclash-rpkg-${{ github.sha }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 14
+          if-no-files-found: error
+
+  panel:
+    name: Chromium 面板与本地网络模拟
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: panel
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - name: 编译本次提交的服务端
+        run: cargo build --locked
+      - name: 安装锁定的浏览器测试依赖
+        working-directory: tests/e2e
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - name: 运行面板、DNS、订阅、策略组与混合代理回归
+        working-directory: tests/e2e
+        run: npm test
+      - name: 保存浏览器报告及失败现场
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: playwright-report-${{ github.run_attempt }}
+          path: |
+            tests/e2e/playwright-report/
+            tests/e2e/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  live:
+    name: 外网实测（REALITY 指纹 · QUIC/HTTP3，不阻断）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-x86_64-unknown-linux-gnu
+          save-if: false
+      - name: 运行需要公网 TCP/UDP 443 的测试
+        run: cargo test --locked -- --ignored --nocapture
+
+  ci-ok:
+    name: CI 全部通过
+    if: ${{ always() }}
+    needs: [static, test, arm64, package, panel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 汇总必需任务结果
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS" | jq -e 'to_entries | any(.value.result != "success")' > /dev/null; then
+            echo "::error::存在未通过的必需任务"
+            exit 1
+          fi

@@ -1,3 +1,5 @@
-# Exclude build/packaging scripts from GitHub Linguist language statistics
+# Exclude build/packaging/CI/test scripts from GitHub Linguist language statistics
 scripts/* -linguist-detectable
 scripts/** -linguist-detectable
+.github/** -linguist-detectable
+tests/** -linguist-detectable
