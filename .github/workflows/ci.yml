@@ -6,9 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 每次分支推送和手动运行独立排队，仅同一 PR 的旧检查可被替换。
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
