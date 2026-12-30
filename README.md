@@ -18,7 +18,7 @@
 
 | 核心特性 | 客观表现 |
 |---|---|
-| **轻量化架构** | `aarch64-unknown-linux-musl` 纯 Rust 静态单文件（零 C 依赖、零 GC），安装包约 **2.18 MiB**，路由器实测常驻内存约 **8–12 MiB**（清单配额上限 **64 MiB**，策略组共享 4 个测速槽位） |
+| **轻量化架构** | `aarch64-unknown-linux-musl` 纯 Rust 静态单文件（零 C 依赖、零 GC），安装包约 **2.18 MiB**，路由器实测常驻内存约 **8–12 MiB** |
 | **多协议与传输** | 支持 VLESS（含 REALITY / XTLS-Vision）、VMess、Trojan、Shadowsocks（含 SS-2022）、AnyTLS、Hysteria2、TUIC v5 及 SOCKS5/HTTP，覆盖主流传输与浏览器 TLS 指纹 |
 | **规则与路由体系** | 兼容 Clash YAML / sing-box JSON / Base64 / 分享链接及 `proxy-providers` 外部代理集；支持多订阅切换、策略组调度、内置 `.mrs` 规则集与设备级策略 |
 | **DNS 与连接管理** | 支持 Fake-IP / Redir-Host 模式、自定义 DoH/UDP 上游、TLS/HTTP 域名嗅探与流量控制，切换模式或出口时仅重连受影响的连接 |
