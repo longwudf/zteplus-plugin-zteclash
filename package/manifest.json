@@ -15,7 +15,7 @@
   "entry_mode": "xz_runtime",
   "reload": "sighup",
   "restart": "on_failure",
-  "memory_mb": 48,
+  "memory_mb": 64,
   "cpu_affinity": "non_cpu0",
   "privileged": false,
   "healthcheck": {

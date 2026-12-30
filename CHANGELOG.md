@@ -4,13 +4,22 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（SemVer 2.0.0）](https://semver.org/lang/zh-CN/)。
 
-## 1.1.0 开发分支（revision 14）
-
-- 将转发、DNS、测速与连接管理迁入 rillroute-core v0.7.1，保留宿主 API、设备识别和精确国内 IP 规则。
-- 限制 AnyTLS 队列积压，策略组共享四个测速槽位，支持 Hysteria2 Huffman 编码的 233 认证响应。内存配额调为 48 MiB。
-- 订阅独立保存节点解析策略。面板展示监听器健康与 DNS 统计，规则集缓存支持离线启动。
-
 ## [Unreleased]
+
+## [1.1.0] - 2026-12-31
+
+### 架构与核心升级
+- **统一接入独立纯 Rust 核心 `rillroute-core v0.7.1`**（revision 14）：将代理转发、DNS、策略组测速、精准断连与连接遥测迁入共享核心，净精简 14,100+ 行重复内核代码，完整保留 ZTEPlus 宿主 API、设备识别、Web 控制台与 `geoip-cn.mrs` 精确国内 IP 分流。
+- **全面强化现代协议与传输支持**：支持 VLESS REALITY（含 X25519MLKEM768 混合密钥交换与 TLS 1.3 HRR 重试，兼容最新服务端）、`xtls-rprx-vision` 双向直通与 XUDP、Hysteria2 Salamander 混淆、DoT（`tls://`）、WebSocket Early Data 与 HTTPUpgrade。
+
+### 新增
+- **订阅来源级 `dns.nameserver-policy` 节点解析**（修复 #6）：解析并按订阅来源独立保存 `dns.nameserver-policy`（支持 UDP/TCP/DoH/DoT 及上游列表），仅用于该来源节点（含 `proxy-providers` 展开节点）的入口域名解析与测速，DNS 上游域名由宿主 DNS 自举解析防环路，不污染全局局域网 DNS 设置。
+- **规则集离线持久化缓存与面板实时健康**：HTTP 规则集支持后台自动刷新与本地原子缓存（支持离线冷启动与 `SIGHUP` 重载）；面板概览页展示各监听器独立健康状态与真实 DNS / Fake-IP 实时计数。
+
+### 修复与优化
+- **彻底优化高流量与多组测速内存峰值，提升清单配额至 64 MiB**（修复 #5）：AnyTLS 出站全面改为有界队列、背压控制与同步流回收；全部策略组自动测速共用全局 4 并发槽位，避免多组并发测速引发内存尖刺；插件清单 `memory_mb` 配额由 `24 MiB` 提升至 `64 MiB`（仅提高 cgroup 上限，不增加平时内存占用）。
+- **修复 Hysteria2 认证响应解码与 SS-2022 兼容性**：修正 Hysteria2 HTTP/3 QPACK RFC 7541 Huffman `:status: 233` 状态码解码错误，修复 Shadowsocks-2022 TCP 首包填充与 16 位大帧接收问题，以及 Linux `REDIRECT` 原始目标地址长度校验问题。
+- **旧小众协议兼容提示**：不再支持已弃用的 Snell、ShadowTLS、明文 Shadowsocks 及 SS obfs TLS 模式，启用含此类节点的来源时将明确报错提示（停用来源可继续保留在配置中）。
 
 ## [1.0.5] - 2026-12-27
 
@@ -67,7 +76,8 @@
 ### 新增
 - 首个正式版本发布：面向 ZTEPlus ARM64 路由器的纯 Rust 静态编译透明代理与智能分流插件。
 
-[Unreleased]: https://github.com/longwudf/zteplus-plugin-zteclash/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/longwudf/zteplus-plugin-zteclash/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/longwudf/zteplus-plugin-zteclash/compare/v1.0.5...v1.1.0
 [1.0.5]: https://github.com/longwudf/zteplus-plugin-zteclash/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/longwudf/zteplus-plugin-zteclash/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/longwudf/zteplus-plugin-zteclash/compare/v1.0.2...v1.0.3
