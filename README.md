@@ -18,8 +18,8 @@
 
 | 核心特性 | 客观表现 |
 |---|---|
-| **轻量化架构** | `aarch64-unknown-linux-musl` 纯 Rust 静态单文件（零 C 依赖、零 GC），签名安装包约 **2.0 MiB**，路由器实测常驻内存约 **5–15 MiB** |
-| **多协议与传输** | 支持 VLESS（含 REALITY / XTLS-Vision）、VMess、Trojan、Shadowsocks（含 SS-2022）、AnyTLS、Hysteria2、TUIC v5、Snell v1–v4、ShadowTLS v1–v3 及 SOCKS5/HTTP，覆盖主流传输与浏览器 TLS 指纹 |
+| **轻量化架构** | `aarch64-unknown-linux-musl` 纯 Rust 静态单文件（零 C 依赖、零 GC），插件内存配额 **48 MiB**，策略组共享 4 个测速槽位 |
+| **多协议与传输** | 支持 VLESS（含 REALITY / XTLS-Vision）、VMess、Trojan、Shadowsocks（含 SS-2022）、AnyTLS、Hysteria2、TUIC v5 及 SOCKS5/HTTP，覆盖主流传输与浏览器 TLS 指纹 |
 | **规则与路由体系** | 兼容 Clash YAML / sing-box JSON / Base64 / 分享链接及 `proxy-providers` 外部代理集；支持多订阅切换、策略组调度、内置 `.mrs` 规则集与设备级策略 |
 | **DNS 与连接管理** | 支持 Fake-IP / Redir-Host 模式、自定义 DoH/UDP 上游、TLS/HTTP 域名嗅探与流量控制，切换模式或出口时仅重连受影响的连接 |
 | **平台原生集成** | 遵循 ZTEPlus RPKG v1.2 规范，支持动态端口分配、健康巡检、热重载与宿主设备联动，停用或异常时自动恢复直连 |
@@ -37,7 +37,7 @@
 
 ## 功能概览
 
-- **协议与传输层**：内置 Shadowsocks（含 SS-2022 BLAKE3 与插件）、Trojan、VMess（AEAD）、VLESS（含 REALITY / `xtls-rprx-vision`）、AnyTLS（会话复用与证书指纹绑定）、Hysteria2（QUIC / Salamander / 端口跳跃）、TUIC v5、Snell v1–v4、ShadowTLS v1–v3、SOCKS5/HTTP 以及 `dialer-proxy` 链式代理；覆盖 TCP、TLS 1.3/1.2、浏览器 TLS 指纹、WebSocket（含 0-RTT Early Data）、HTTPUpgrade、HTTP/2、gRPC、XHTTP 与 QUIC。
+- **协议与传输层**：内置 Shadowsocks（含 SS-2022 BLAKE3 与插件）、Trojan、VMess（AEAD）、VLESS（含 REALITY / `xtls-rprx-vision`）、AnyTLS（会话复用与证书指纹绑定）、Hysteria2（QUIC / Salamander / 端口跳跃）、TUIC v5、SOCKS5/HTTP 以及 `dialer-proxy` 链式代理；覆盖 TCP、TLS 1.3/1.2、浏览器 TLS 指纹、WebSocket（含 0-RTT Early Data）、HTTPUpgrade、HTTP/2、gRPC、XHTTP 与 QUIC。
 - **订阅、策略组与规则**：支持多订阅管理与快速切换、手动选择（`select`）、自动选优（`url-test`）、故障切换（`fallback`）与负载均衡（`load-balance`）；完整支持常见 Clash 规则语法、内置 MetaCubeX `.mrs` 按需加载、远程 `Rule-Providers` 与局域网设备分流。
 - **DNS、嗅探与流量控制**：支持 Fake-IP（黑/白名单过滤）、自定义 UDP/TCP/DoH 上游、`nameserver-policy`、自定义 Hosts、TLS SNI / HTTP Host 透明嗅探、常用端口限制以及目标 IP/端口绕过。
 - **Web 控制台与工具**：内置运行状态概览、快捷出口切换、实时流量统计、生效规则检索、活动连接管理、网络连通与归属诊断、PAC 生成与 YAML/JSON 配置导入导出，同时提供局域网混合代理（SOCKS5/HTTP）与标准外部控制 API。

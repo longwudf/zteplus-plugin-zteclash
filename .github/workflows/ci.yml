@@ -71,6 +71,18 @@ jobs:
             cargo test --locked --target ${{ matrix.target }} --quiet
           done
 
+      - name: 隔离环回验证已建立连接的精准断连
+        run: |
+          exe=$(cargo test --locked --target ${{ matrix.target }} --no-run --message-format=json |
+            jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          test -x "$exe"
+          sudo unshare -n sh -eu -c '
+            ip link set lo up
+            ip addr add 11.0.0.1/32 dev lo
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups "$3" --ignored --exact state::migration::established_streams_survive_selective_reload
+          ' sh "$(id -u)" "$(id -g)" "$exe" | tee "$RUNNER_TEMP/selective.log"
+          grep -q "1 passed" "$RUNNER_TEMP/selective.log"
+
   arm64:
     name: ARM64 原生测试与静态构建
     runs-on: ubuntu-24.04-arm
@@ -94,6 +106,7 @@ jobs:
           cargo build --locked --release --target "$TARGET"
           binary="target/$TARGET/release/zteclash"
           test -x "$binary"
+          test "$("$binary" --version)" = "ZTEClash $(jq -r .version package/manifest.json)"
           file "$binary"
           readelf -h "$binary" | grep -E 'Machine: +AArch64'
           readelf -l -d "$binary" > "$RUNNER_TEMP/elf.txt"
@@ -244,27 +257,31 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  live:
-    name: 外网实测（REALITY 指纹 · QUIC/HTTP3，不阻断）
+  core:
+    name: 固定核心协议回归
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    continue-on-error: true
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: 校验锁定的核心版本
+        run: grep -F 'rillroute?tag=v0.7.0#afd78f01126dfc2d82f8acefb17c36d5e8ecc05b' Cargo.lock
+      - uses: actions/checkout@v6
         with:
-          key: test-x86_64-unknown-linux-gnu
-          save-if: false
-      - name: 运行需要公网 TCP/UDP 443 的测试
-        run: cargo test --locked -- --ignored --nocapture
+          repository: longwudf/rillroute
+          ref: afd78f01126dfc2d82f8acefb17c36d5e8ecc05b
+          path: .ci/core
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 背压、会话回收、认证、帧长度及来源 DNS
+        working-directory: .ci/core
+        run: cargo test --locked -p rillroute-core --lib --no-default-features --features yaml,dns,redirect,quic,embedded-geosite,udp,reality,vision
 
   ci-ok:
     name: CI 全部通过
     if: ${{ always() }}
-    needs: [static, test, arm64, package, panel]
+    needs: [static, test, arm64, package, panel, core]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -1,10 +1,11 @@
 param(
     [switch]$SkipBuild,
-    [string]$KeyPath = ""
+    [string]$KeyPath = "",
+    [string]$OutputDir = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$Dist = Join-Path $Root "dist"
+$Dist = if ($OutputDir) { [IO.Path]::GetFullPath($OutputDir) } else { Join-Path $Root "dist" }
 $Stage = Join-Path $Dist "stage"
 $Rpkg = Join-Path $Root "scripts\rpkg.exe"
 $TargetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
@@ -18,7 +19,7 @@ if (-not $XzExe) { throw "xz binary not found" }
 
 if (-not $SkipBuild) {
     Push-Location $Root
-    cargo build --release --target aarch64-unknown-linux-musl
+    cargo build --locked --release --target aarch64-unknown-linux-musl
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     Pop-Location
 }
@@ -29,6 +30,7 @@ if ($elf[0] -ne 0x7f -or $elf[1] -ne 0x45 -or $elf[2] -ne 0x4c -or $elf[3] -ne 0
     throw "Binary is not a valid Linux ARM64 ELF"
 }
 
+if ($OutputDir -and (Test-Path $Stage)) { throw "Use a fresh output directory" }
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force -Path "$Stage\bin", "$Stage\assets", $Dist | Out-Null
 Copy-Item "$Root\package\manifest.json" "$Stage\manifest.json"

@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（SemVer 2.0.0）](https://semver.org/lang/zh-CN/)。
 
+## 1.1.0 开发分支（revision 14）
+
+- 将转发、DNS、测速与连接管理迁入 rillroute-core v0.7.0，保留宿主 API、设备识别和精确国内 IP 规则。
+- 限制 AnyTLS 队列积压，策略组共享四个测速槽位，支持 Hysteria2 Huffman 编码的 233 认证响应。内存配额调为 48 MiB。
+- 订阅独立保存节点解析策略。面板展示监听器健康与 DNS 统计，规则集缓存支持离线启动。
+
 ## [Unreleased]
 
 ## [1.0.5] - 2026-12-27
