@@ -83,7 +83,7 @@
 
 ## 1.1.0 迁移预览
 
-插件固定使用 rillroute-core v0.7.0。升级测试前请备份数据目录下的 config.json。旧订阅没有 nameserver_policy 时使用空策略，重新获取订阅后写入。每个来源的 dns.nameserver-policy 仅用于该来源节点的入口解析，包括展开的节点提供方。解析器域名通过宿主上游解析，策略失败回退宿主，不改写局域网 DNS 设置。请只导入可信来源，策略可指定内网 DNS 地址。
+插件固定使用 rillroute-core v0.7.1。升级测试前请备份数据目录下的 config.json。旧订阅没有 nameserver_policy 时使用空策略，重新获取订阅后写入。每个来源的 dns.nameserver-policy 仅用于该来源节点的入口解析，包括展开的节点提供方。解析器域名通过宿主上游解析，策略失败回退宿主，不改写局域网 DNS 设置。请只导入可信来源，策略可指定内网 DNS 地址。
 
 不支持 Snell、ShadowTLS、明文 SS 及 SS 的 obfs TLS 模式。请先在旧版本中停用含这些节点的来源，或移除相应节点后再启用。停用来源仍保留在配置中。
 

@@ -1291,8 +1291,8 @@ dependencies = [
 
 [[package]]
 name = "rillroute-core"
-version = "0.7.0"
-source = "git+https://github.com/longwudf/rillroute?tag=v0.7.0#afd78f01126dfc2d82f8acefb17c36d5e8ecc05b"
+version = "0.7.1"
+source = "git+https://github.com/longwudf/rillroute?tag=v0.7.1#80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1"
 dependencies = [
  "aes",
  "aes-gcm",

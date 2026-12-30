@@ -266,11 +266,11 @@ jobs:
         with:
           persist-credentials: false
       - name: 校验锁定的核心版本
-        run: grep -F 'rillroute?tag=v0.7.0#afd78f01126dfc2d82f8acefb17c36d5e8ecc05b' Cargo.lock
+        run: grep -F 'rillroute?tag=v0.7.1#80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1' Cargo.lock
       - uses: actions/checkout@v6
         with:
           repository: longwudf/rillroute
-          ref: afd78f01126dfc2d82f8acefb17c36d5e8ecc05b
+          ref: 80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1
           path: .ci/core
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
