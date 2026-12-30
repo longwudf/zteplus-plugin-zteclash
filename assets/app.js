@@ -1197,6 +1197,9 @@
     if (request !== statusRequest || (state && data.serial < state.serial)) return;
     overviewEpoch++;
     state = data;
+    const labels = {dns_udp: "DNS UDP", dns_tcp: "DNS TCP", redirect_tcp: "透明代理", mixed: "混合代理"};
+    $("stListeners").textContent = Object.entries(labels).map(([k, label]) =>
+      label + " " + (data.listeners?.[k] == null ? "未启用" : data.listeners[k] ? "正常" : "异常")).join(" · ");
     state._latencies = Object.fromEntries((data.nodes || [])
       .filter(n => n.latency != null).map(n => [n.name, n.latency]));
     renderOverview();
@@ -1223,9 +1226,6 @@
       $("stRss").textContent = m.rss > 0 ? (m.rss / 1048576).toFixed(2) + " MiB" : "—";
       $("stLoad").textContent = m.load_avg || "0.00";
       $("stFake").textContent = String(m.fake_used || 0);
-      const labels = {dns_udp: "DNS UDP", dns_tcp: "DNS TCP", redirect_tcp: "透明代理", mixed: "混合代理"};
-      $("stListeners").textContent = Object.entries(labels).map(([k, label]) =>
-        label + " " + (data.listeners?.[k] == null ? "未启用" : data.listeners[k] ? "正常" : "异常")).join(" · ");
       $("stDns").textContent = `DNS 虚拟解析 ${m.dns_proxy || 0} / 真实解析 ${m.dns_direct || 0} · 缓存命中 ${m.dns_cache_hits || 0}`;
       // A metrics request sent before a restart must not restore the old timer.
       if (state && m.serial === state.serial) {

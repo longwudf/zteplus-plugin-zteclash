@@ -202,6 +202,7 @@ test("首页布局、空配置回滚和宿主接口", async ({ page, panel, sand
 
   await home("[data-area=bypass_cn]", "rule", "bypass_cn");
   assert.equal(disk().enabled, false);
+  await expect(page.locator("#stListeners")).toContainText("DNS UDP 正常 · DNS TCP 正常");
   assert.equal(await dns("www.google.com"), "192.0.2.17");
   await home("[data-area=community]", "rule", "community");
   for (const path of ["health", "proxy.pac", "version", "proxies", "connections", "configs", "rules"]) {
@@ -351,6 +352,7 @@ test("首页乱序响应、连续点击、写入失败、外部更新与进程�
   await checked("[data-area=bypass_cn]");
   await click("[data-op=redir]");
   await idle();
+  await expect(page.locator("#stListeners")).toContainText("DNS UDP 正常 · DNS TCP 正常");
   assert.equal(await dns("www.google.com"), "192.0.2.17");
   await click("[data-op=fakeip]");
   await idle();
