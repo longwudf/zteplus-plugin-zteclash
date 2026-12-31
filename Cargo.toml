@@ -1,6 +1,6 @@
 [package]
 name = "zteclash"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 authors = ["longwudf <https://github.com/longwudf>"]
 license = "GPL-3.0-only"
@@ -8,7 +8,7 @@ repository = "https://github.com/longwudf/zteplus-plugin-zteclash"
 description = "ZTEClash — Pure Rust zero-GC ultra-light transparent proxy and smart routing engine for ZTEPlus routers"
 
 [dependencies]
-rillroute-core = { git = "https://github.com/longwudf/rillroute", tag = "v0.7.1", default-features = false, features = ["yaml", "dns", "redirect", "quic", "embedded-geosite", "udp", "reality", "vision"] }
+rillroute-core = { git = "https://github.com/longwudf/rillroute", tag = "v0.7.2", default-features = false, features = ["yaml", "dns", "redirect", "quic", "embedded-geosite", "udp", "reality", "vision"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

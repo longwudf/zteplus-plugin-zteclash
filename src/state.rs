@@ -162,7 +162,8 @@ pub fn core_node(node: &config::Node) -> Result<rillroute_core::config::Node, St
         alpn: node.alpn.clone(),
         fingerprint: node.fingerprint.clone(),
         client_fingerprint: node.client_fingerprint.clone(),
-        skip_cert_verify_requested: node.skip_cert_verify_requested,
+        skip_cert_verify_requested: node.reality_public_key.is_none()
+            && node.skip_cert_verify_requested,
         flow: node.flow.clone(),
         network: node.network.clone(),
         ws_path: node.ws_path.clone(),
@@ -280,6 +281,11 @@ fn core_source(
 ) -> Result<rillroute_core::config::SubscriptionSource, String> {
     let mut nodes = Vec::with_capacity(source.nodes.len());
     for node in &source.nodes {
+        if node.reality_public_key.is_some()
+            && (node.fingerprint.is_some() || source.pins.contains_key(&node.name))
+        {
+            return Err(format!("节点 {} 的 REALITY 不允许手动证书指纹", node.name));
+        }
         let out = core_node(node)?;
         if out.sni != node.sni
             && (source.pins.contains_key(&node.name) || source.skip_verify.contains_key(&node.name))
@@ -1891,6 +1897,9 @@ pub mod config {
         }
 
         pub fn skip_verify_active(&self, src: &SubscriptionSource, node: &Node) -> bool {
+            if node.reality_public_key.is_some() {
+                return false;
+            }
             if self.effective_pin(src, node).is_some() {
                 return false;
             }
@@ -1915,6 +1924,14 @@ pub mod config {
             }
             let mut cfg: AppConfig =
                 serde_json::from_slice(&raw).map_err(|e| format!("解析配置失败: {e}"))?;
+            for source in &mut cfg.sources {
+                for node in &mut source.nodes {
+                    if node.reality_public_key.is_some() {
+                        node.skip_cert_verify_requested = false;
+                        source.skip_verify.remove(&node.name);
+                    }
+                }
+            }
             cfg.ensure_default_groups();
             Ok(cfg)
         }
@@ -2745,11 +2762,11 @@ pub mod sub {
             n.xhttp_host = val_str(xhttp, "host");
         }
         if let Some(ro) = v.get("reality-opts") {
-            n.reality_public_key = val_str(ro, "public-key");
-            n.reality_short_id = val_str(ro, "short-id");
-            if n.reality_public_key.is_some() {
-                n.tls = true;
+            n.reality_public_key = Some(val_str(ro, "public-key")?);
+            if v.get("fingerprint").is_some() && n.fingerprint.is_none() {
+                n.fingerprint = Some(String::new());
             }
+            n.reality_short_id = val_str(ro, "short-id");
         }
         if let Some(ho) = v.get("http-opts") {
             n.http_method = val_str(ho, "method");
@@ -2820,6 +2837,10 @@ pub mod sub {
                 n.plugin_path = val_str(po, "path");
                 n.plugin_tls = val_bool(po, "tls");
             }
+        }
+        if n.reality_public_key.is_some() {
+            n.skip_cert_verify_requested = false;
+            n.tls = true;
         }
         Some(n)
     }
@@ -3025,9 +3046,9 @@ pub mod sub {
                     .get("flow")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                skip_cert_verify_requested: reality_pk.is_none() && skip_req,
                 reality_public_key: reality_pk,
                 reality_short_id: reality_sid,
-                skip_cert_verify_requested: skip_req,
                 network,
                 ws_path,
                 ws_host,
@@ -3356,6 +3377,10 @@ pub mod sub {
                 n.password = pass;
             }
             _ => {}
+        }
+        if n.reality_public_key.is_some() {
+            n.skip_cert_verify_requested = false;
+            n.tls = true;
         }
         Some(n)
     }

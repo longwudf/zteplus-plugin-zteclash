@@ -968,7 +968,7 @@ async fn dispatch_inner(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde
                 "usage": bundle.usage,
                 "nodes": bundle.nodes.iter().map(|n| serde_json::json!({
                     "name": n.name, "type": n.kind, "server": n.server, "port": n.port,
-                    "tls": n.tls, "pinned": n.fingerprint.is_some(), "skip_req": n.skip_cert_verify_requested,
+                    "tls": n.tls, "pinned": n.fingerprint.is_some(), "skip_req": n.reality_public_key.is_none() && n.skip_cert_verify_requested,
                 })).collect::<Vec<_>>(),
                 "groups": bundle.groups.iter().map(|g| serde_json::json!({
                     "name": g.name, "type": g.kind, "count": g.proxies.len(), "include_all": g.include_all
@@ -1794,7 +1794,7 @@ async fn dispatch_inner(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde
 
         // ---- Clash / Mihomo External Controller Compatible API ----
         ("GET", "/version") => ok_resp(serde_json::json!({
-            "version": "ZTEClash 1.1.0",
+            "version": "ZTEClash 1.1.1",
             "meta": true,
             "premium": true,
         })),
@@ -1987,7 +1987,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
                     "pinned": cfg_ref.effective_pin(s, n).is_some(),
                     "supports_pin": n.supports_tls_pin(),
                     "skip_verify_active": cfg_ref.skip_verify_active(s, n),
-                    "skip_verify_requested": n.skip_cert_verify_requested,
+                    "skip_verify_requested": n.reality_public_key.is_none() && n.skip_cert_verify_requested,
                     "ports": n.ports,
                     "dialer_proxy": n.dialer_proxy,
                     "favorite": cfg_ref.favorites.iter().any(|v| v == key),
@@ -1998,7 +1998,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .collect();
 
     ok_resp(serde_json::json!({
-        "version": "1.1.0","listeners":listeners,
+        "version": "1.1.1","listeners":listeners,
         "active_source_id": cfg.active_source_id,
         "engine": "ZTEClash Pure Rust (Zero-GC)",
         "enabled": cfg.enabled,
@@ -2093,7 +2093,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     }
     let events = state.engine.telemetry().get_events(0);
     let md = format!(
-        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.1.0 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 虚拟解析 {}, 真实解析 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
+        "# ZTEClash 脱敏诊断报告\n\n- 版本: 1.1.1 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 虚拟解析 {}, 真实解析 {}, 缓存命中 {}, 失败 {}\n- 宿主根证书已加载: {}\n- 最近事件数: {}\n",
         state.profile_name,
         state.slot_capacity,
         cfg.mode.as_str(),
@@ -2120,7 +2120,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     serde_json::json!({
         "markdown": md,
         "json": {
-            "version": "1.1.0",
+            "version": "1.1.1",
         "active_source_id": cfg.active_source_id,
             "profile": state.profile_name,
             "mode": cfg.mode.as_str(),
@@ -2474,7 +2474,7 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
         if let Some(ref sni) = n.sni {
             y.push_str(&format!(", sni: {}", yaml_esc(sni)));
         }
-        if n.skip_cert_verify_requested {
+        if n.reality_public_key.is_none() && n.skip_cert_verify_requested {
             y.push_str(", skip-cert-verify: true");
         }
         if let Some(ref net) = n.network {
@@ -2802,6 +2802,58 @@ mod routing_and_refresh_tests {
         s.engine.shutdown().await;
         std::fs::remove_file(&s.config_path).unwrap();
         std::fs::remove_dir(&s.data_dir).unwrap();
+    }
+    #[tokio::test]
+    async fn reality_subscription_roundtrip() {
+        let content = r#"proxies:
+ - {name: real, type: vless, server: node.example, port: 443, uuid: 12345678-1234-1234-1234-123456789abc, tls: true, servername: origin.example, skip-cert-verify: true, reality-opts: {public-key: 'CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', short-id: 'ab12'}}
+ - {name: hy, type: hysteria2, server: quic.example, port: 443, password: dummy, skip-cert-verify: true}"#;
+        for allow in [false, true] {
+            let s = app().await;
+            let mut initial = s.config.read().unwrap().clone();
+            initial.allow_insecure_nodes = false;
+            s.apply_config(initial, false).await.unwrap();
+            let (code, preview) = dispatch_api(
+                &post(
+                    "/api/sources/preview",
+                    serde_json::json!({"content":content}),
+                ),
+                &s,
+            )
+            .await;
+            assert_eq!(code, 200, "{preview}");
+            assert_eq!(preview["nodes"][0]["skip_req"], false);
+            assert_eq!(preview["nodes"][1]["skip_req"], true);
+            let (code, reply) = dispatch_api(
+                &post(
+                    "/api/sources/commit",
+                    serde_json::json!({"ticket":preview["ticket"],"allow_skip_verify":allow}),
+                ),
+                &s,
+            )
+            .await;
+            assert_eq!(code, 200, "{reply}");
+            let path = &s.config_path;
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            saved["sources"][0]["nodes"][0]["skip_cert_verify_requested"] = true.into();
+            std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            s.reload_from_disk().await.unwrap();
+            let mut cfg = s.config.read().unwrap().clone();
+            assert!(!cfg.allow_insecure_nodes);
+            let source = &cfg.sources[0];
+            assert!(!source.nodes[0].skip_cert_verify_requested);
+            assert!(!cfg.skip_verify_active(source, &source.nodes[0]));
+            assert_eq!(cfg.skip_verify_active(source, &source.nodes[1]), allow);
+            cfg.sources[0].nodes[0].fingerprint = Some("ab".repeat(32));
+            assert!(s.apply_config(cfg, false).await.is_err());
+            s.engine.shutdown().await;
+            std::fs::remove_file(&s.config_path).unwrap();
+            std::fs::remove_dir(&s.data_dir).unwrap();
+        }
+        let link=b"vless://12345678-1234-1234-1234-123456789abc@node.example:443?security=reality&pbk=CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&allowInsecure=1#demo";
+        let n = &parse_subscription_content(link).unwrap().nodes[0];
+        assert!(n.reality_public_key.is_some() && !n.skip_cert_verify_requested);
     }
     #[tokio::test]
     async fn disabled_access_control_ignores_saved_device_rules() {
