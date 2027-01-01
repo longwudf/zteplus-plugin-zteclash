@@ -182,10 +182,10 @@ jobs:
           node -e 'const r=require(process.argv[1]); if(!r.valid){console.error(JSON.stringify(r,null,2));process.exit(1)}' "$RUNNER_TEMP/lint.json"
 
           # 使用一次性密钥完整演练签名与验签流程（不上传该签名包）
-          "$RPKG" keygen -key "$RUNNER_TEMP/ci.key" -pub "$RUNNER_TEMP/ci.pub" > /dev/null
-          "$RPKG" pack -format tar -dir "$STAGE" -key "$RUNNER_TEMP/ci.key" -out "$RUNNER_TEMP/signed.rpkg" > /dev/null
+          "$RPKG" keygen -key /dev/fd/3 -pub "$RUNNER_TEMP/ci.pub" 3>&1 > /dev/null |
+            "$RPKG" pack -format tar -dir "$STAGE" -key /dev/stdin -out "$RUNNER_TEMP/signed.rpkg" > /dev/null
           "$RPKG" verify -in "$RUNNER_TEMP/signed.rpkg" -pub "$RUNNER_TEMP/ci.pub" > /dev/null
-          rm -f "$RUNNER_TEMP/ci.key" "$RUNNER_TEMP/signed.rpkg"
+          rm -f "$RUNNER_TEMP/signed.rpkg"
 
           # 生成供实机测试的未签名包
           NAME="zteclash-${VER}-${GITHUB_SHA::7}-arm64-unsigned.rpkg"
@@ -266,11 +266,11 @@ jobs:
         with:
           persist-credentials: false
       - name: 校验锁定的核心版本
-        run: grep -F 'rillroute?tag=v0.7.1#80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1' Cargo.lock
+        run: grep -F 'rillroute?tag=v0.7.2#411093ffcac7974b946296bdd5a0ea6465203ffa' Cargo.lock
       - uses: actions/checkout@v6
         with:
           repository: longwudf/rillroute
-          ref: 80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1
+          ref: 411093ffcac7974b946296bdd5a0ea6465203ffa
           path: .ci/core
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
